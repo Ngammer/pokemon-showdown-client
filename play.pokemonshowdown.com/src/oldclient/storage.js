@@ -624,6 +624,7 @@ Storage.compareTeams = function (serverTeam, localTeam) {
 };
 
 Storage.loadRemoteTeams = function (after) {
+	if (Storage.prefs('nosyncteams')) return;
 	$.get(app.user.getActionPHP(), { act: 'getteams' }, Storage.safeJSON(function (data) {
 		if (data.actionerror) {
 			return app.addPopupMessage('Error loading uploaded teams: ' + data.actionerror);
@@ -1156,7 +1157,7 @@ Storage.packedTeamIcons = function (buf) {
 	if (!buf) return '<em>(empty team)</em>';
 
 	return this.packedTeamNames(buf).map(function (species) {
-		return '<span class="picon" style="' + Dex.getPokemonIcon(species) + ';float:left;overflow:visible"><span style="font-size:0px">' + toID(species) + '</span></span>';
+		return '<span class="picon" style="' + Dex.getPokemonIcon(species) + '"><span style="font-size:0px">' + toID(species) + '</span></span>';
 	}).join('');
 };
 
@@ -1386,7 +1387,7 @@ Storage.exportFolder = function (folder) {
 	}
 	return buf;
 };
-Storage.exportTeam = function (team, hidestats) {
+Storage.exportTeam = function (team, hidestats, shownature) {
 	if (!team) return "";
 	if (typeof team === 'string') {
 		if (team.indexOf('\n') >= 0) return team;
@@ -1450,9 +1451,11 @@ Storage.exportTeam = function (team, hidestats) {
 			if (!first) {
 				text += "  \n";
 			}
-			if (curSet.nature) {
-				text += '' + curSet.nature + ' Nature' + "  \n";
-			}
+		}
+		if ((!hidestats || shownature) && curSet.nature) {
+			text += '' + curSet.nature + ' Nature' + "  \n";
+		}
+		if (!hidestats) {
 			var first = true;
 			if (curSet.ivs) {
 				var defaultIvs = true;

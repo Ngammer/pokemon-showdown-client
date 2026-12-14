@@ -57,6 +57,13 @@ export declare namespace Teams {
 }
 
 export const Teams = new class {
+	getFilename(team: Teams.Team) {
+		const name = `${team.format ? `[${team.format}] ` : ''}${team.name}`.trim().replace(/[\\/]+/g, '');
+		// Leave room for `.txt` and ` (copy)` in a 255-byte filename, a common limit.
+		// This is technically 244 UTF-16 code units, not bytes, but whatever.
+		const filename = name.slice(0, 244);
+		return `${filename || 'Untitled'}.txt`;
+	}
 	pack(team: Teams.PokemonSet[] | null): string {
 		if (!team) return '';
 
@@ -79,7 +86,7 @@ export const Teams = new class {
 			buf += `|${this.packName(set.item)}`;
 
 			// ability
-			buf += `|${this.packName(set.ability)}`;
+			buf += `|${this.packName(set.ability || 'No Ability')}`;
 
 			// moves
 			buf += '|' + set.moves.map(this.packName).join(',');
@@ -176,9 +183,16 @@ export const Teams = new class {
 
 			// ability
 			j = buf.indexOf('|', i);
-			const ability = Dex.abilities.get(buf.substring(i, j)).name;
-			set.ability = (species.abilities &&
-				['', '0', '1', 'H', 'S'].includes(ability) ? species.abilities[ability as '0' || '0'] : ability);
+			const ability = buf.substring(i, j);
+			if (ability === '-') {
+				set.ability = '';
+			} else if (ability === 'H' && species.baseSpecies === 'Zygarde') {
+				set.ability = 'Power Construct';
+			} else if (['', '0', '1', 'H', 'S'].includes(ability)) {
+				set.ability = species.abilities[(ability || '0') as '0'] || (ability ? '!!!ERROR!!!' : '');
+			} else {
+				set.ability = Dex.abilities.get(ability).name;
+			}
 			i = j + 1;
 
 			// moves
@@ -299,6 +313,7 @@ export const Teams = new class {
 	 */
 	exportSet(set: Teams.PokemonSet, dex: ModdedDex = Dex) {
 		const newFormat = false;
+		const ability = set.ability || 'No Ability';
 		let text = '';
 
 		// core
@@ -317,8 +332,8 @@ export const Teams = new class {
 			if (set.ability || dex.gen >= 3) text += `[${set.ability || '(select ability)'}]`;
 			if (set.item || dex.gen >= 2) text += ` @ ${set.item || "(no item)"}`;
 			text += `\n`;
-		} else if (set.ability && set.ability !== 'No Ability') {
-			text += `Ability: ${set.ability}\n`;
+		} else if (toID(ability) !== 'noability' || (dex.gen >= 3 && dex.modid !== 'gen7letsgo')) {
+			text += `Ability: ${ability}\n`;
 		}
 
 		if (newFormat) {
@@ -386,7 +401,13 @@ export const Teams = new class {
 		if (typeof set.happiness === 'number' && set.happiness !== 255 && !isNaN(set.happiness)) {
 			text += `Happiness: ${set.happiness}\n`;
 		}
-		if (typeof set.dynamaxLevel === 'number' && set.dynamaxLevel !== 255 && !isNaN(set.dynamaxLevel)) {
+		if (set.pokeball) {
+			text += `Pokeball: ${set.pokeball}\n`;
+		}
+		if (set.hpType) {
+			text += `Hidden Power: ${set.hpType}\n`;
+		}
+		if (typeof set.dynamaxLevel === 'number' && set.dynamaxLevel !== 10 && !isNaN(set.dynamaxLevel)) {
 			text += `Dynamax Level: ${set.dynamaxLevel}\n`;
 		}
 		if (set.gigantamax) {

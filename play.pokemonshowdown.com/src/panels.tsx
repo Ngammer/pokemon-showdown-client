@@ -11,7 +11,7 @@
 
 import preact from "../js/lib/preact";
 import type { Pokemon, ServerPokemon } from "./battle";
-import { Dex, toID } from "./battle-dex";
+import { Dex, PSUtils, TL, toID } from "./battle-dex";
 import type { Args } from "./battle-text-parser";
 import { BattleTooltips } from "./battle-tooltips";
 import { Net } from "./client-connection";
@@ -22,7 +22,7 @@ import {
 import type { ChatRoom } from "./panel-chat";
 import { PSHeader, PSMiniHeader } from "./panel-topbar";
 
-export const EXTERNAL_REDIRECTS = /^(appeals?|rooms?suggestions?|suggestions?|adminrequests?|bugs?|bugreports?|rules?|faq|credits?|privacy|contact|dex|insecure)$/;
+export const EXTERNAL_REDIRECTS = /^(appeals?|rooms?suggestions?|suggestions?|adminrequests?|bugs?|bugreports?|rules?|faq|credits?|privacy|contact|dex|insecure|oldclient)$/;
 
 export class PSRouter {
 	roomid = '' as RoomID;
@@ -86,8 +86,8 @@ export class PSRouter {
 		let room = PS.room;
 		// some popups don't have URLs and don't generate history
 		// there's definitely a better way to do this but I'm lazy
-		if (room.noURL) room = PS.rooms[PS.popups[PS.popups.length - 2]] || PS.panel;
-		if (room.noURL) room = PS.panel;
+		if (room.noURL) room = PS.rooms[PS.popups[PS.popups.length - 2]] || PS.baseRoom;
+		if (room.noURL) room = PS.baseRoom;
 
 		// don't generate history when focusing things on things visible on the home screen
 		if (room.id === 'news' && room.location === 'mini-window') room = PS.mainmenu;
@@ -97,10 +97,10 @@ export class PSRouter {
 		if (room.id === 'rooms' && PS.leftPanelWidth) room = PS.leftPanel;
 
 		let roomid = room.id;
-		const panelState = (PS.leftPanelWidth && room === PS.panel ?
+		const panelState = (PS.leftPanelWidth && PS.baseRoom ?
 			PS.leftPanel.id + '..' + PS.rightPanel!.id :
 			room.id);
-		const newTitle = roomid === '' ? 'Showdown!' : `${room.title} - Showdown!`;
+		const newTitle = roomid === '' ? 'Showdown!' : `${room.getTitle()} - Showdown!`;
 		let changed: boolean | null = (roomid !== this.roomid);
 
 		this.roomid = roomid;
@@ -142,8 +142,14 @@ export class PSRouter {
 	}
 	subscribeHistory() {
 		const currentRoomid = location.pathname.slice(1);
+		if (currentRoomid === 'newclient' && !/(?:^|;\s*)preactalpha=/.test(document.cookie)) {
+			this.setDefaultClientCookie('new');
+		}
 		if (/^[a-z0-9-]+$/.test(currentRoomid)) {
-			if (currentRoomid !== 'preactalpha' && currentRoomid !== 'preactbeta' && currentRoomid !== 'beta') {
+			if (
+				currentRoomid !== 'preactalpha' && currentRoomid !== 'preactbeta' &&
+				currentRoomid !== 'beta' && currentRoomid !== 'newclient'
+			) {
 				PS.join(currentRoomid as RoomID);
 			}
 		}
@@ -184,6 +190,9 @@ export class PSRouter {
 			}
 		});
 	}
+	setDefaultClientCookie(client: 'old' | 'new') {
+		document.cookie = `preactalpha=${client === 'new' ? '1' : '0'}; expires=Thu, 1 Sep 2027 12:00:00 UTC; path=/`;
+	}
 }
 PS.router = new PSRouter();
 
@@ -198,7 +207,6 @@ export class PSRoomPanel<T extends PSRoom = PSRoom> extends preact.Component<{ r
 		return subscription;
 	}
 	override componentDidMount() {
-		this.props.room.onRequestFocus = options => this.focus(options);
 		this.subscriptions.push(this.props.room.subscribe(args => {
 			if (!args) this.forceUpdate();
 			else this.receiveLine(args);
@@ -237,14 +245,13 @@ export class PSRoomPanel<T extends PSRoom = PSRoom> extends preact.Component<{ r
 		const currentlyHidden = !room.width && room.parentElem && ['popup', 'modal-popup'].includes(room.location);
 		this.updateDimensions();
 		if (currentlyHidden) return;
-		if (room.focusNextUpdate) {
-			const focusOptions = room.focusNextUpdate === true ? undefined : room.focusNextUpdate;
-			room.focusNextUpdate = false;
-			this.focus(focusOptions);
+		if (PS.pendingFocus?.room === room) {
+			const { options } = PS.pendingFocus;
+			PS.pendingFocus = null;
+			this.focus(options);
 		}
 	}
 	override componentWillUnmount() {
-		this.props.room.onRequestFocus = null;
 		for (const subscription of this.subscriptions) {
 			subscription.unsubscribe();
 		}
@@ -254,7 +261,7 @@ export class PSRoomPanel<T extends PSRoom = PSRoom> extends preact.Component<{ r
 		PS.leave(this.props.room.id);
 	}
 	componentDidCatch(err: Error) {
-		this.props.room.caughtError = err.stack || err.message;
+		this.props.room.caughtError = PSUtils.normalizeError(err);
 		this.setState({});
 	}
 	receiveLine(args: Args) {}
@@ -266,7 +273,7 @@ export class PSRoomPanel<T extends PSRoom = PSRoom> extends preact.Component<{ r
 	chooseParentValue(value: string) {
 		const dropdownButton = this.props.room.parentElem as HTMLButtonElement;
 		dropdownButton.value = value;
-		if (dropdownButton.getAttribute('data-href') !== '/formatdropdown') {
+		if (!dropdownButton.getAttribute('data-href')) {
 			// button was made by |html| rather than <FormatDropdown>
 			dropdownButton.innerText = value;
 		}
@@ -275,16 +282,25 @@ export class PSRoomPanel<T extends PSRoom = PSRoom> extends preact.Component<{ r
 		PS.closePopup();
 	}
 	focus(options?: PSRoomFocusOptions) {
-		if (!options?.preventScroll && !PS.isPopup(this.props.room)) PSView.scrollToRoom();
+		const room = this.props.room;
+		if (!options?.preventScroll && !PS.isPopup(room)) {
+			PSView.scrollToRoom();
+			if (room.location === 'mini-window') {
+				this.base?.closest<HTMLElement>('.mini-window')?.scrollIntoView({
+					block: 'nearest',
+					inline: 'nearest',
+				});
+			}
+		}
 		if (PSView.hasTapped) return;
 
 		const autofocus = this.base?.querySelector<HTMLElement>('.autofocus');
-		PSView.politeFocus(autofocus);
+		PSView.politeFocus(autofocus || (PS.isPopup(room) ? this.base! : null));
 		(autofocus as HTMLInputElement)?.select?.();
 	}
 	override render() {
 		return <PSPanelWrapper room={this.props.room}>
-			<div class="mainmessage"><p>Loading...</p></div>
+			<div class="mainmessage"><p>{TL`Loading...`}</p></div>
 		</PSPanelWrapper>;
 	}
 }
@@ -326,7 +342,10 @@ export function PSPanelWrapper(props: {
 	}
 	if (PS.isPopup(room)) {
 		const style = PSView.getPopupStyle(room, props.width, props.fullSize);
-		return <div class="ps-popup" id={`room-${room.id}`} style={style} onDragEnter={props.onDragEnter}>
+		// tabIndex -1 makes it focusable but not tabbable, for use as a default focus
+		return <div
+			class="ps-popup" id={`room-${room.id}`} style={style} tabIndex={-1} onDragEnter={props.onDragEnter}
+		>
 			{contents}
 		</div>;
 	}
@@ -344,7 +363,7 @@ export function PSPanelWrapper(props: {
 
 export class PSPanelErrorBoundary extends preact.Component<{ room: PSRoom }> {
 	componentDidCatch(err: Error) {
-		this.props.room.caughtError = err.stack || err.message;
+		this.props.room.caughtError = PSUtils.normalizeError(err);
 		this.setState({});
 	}
 	override render() {
@@ -370,11 +389,13 @@ export class PSView extends preact.Component {
 	/** mode where the tabbar is scrolled rather than always being there */
 	static narrowMode = false;
 	static cssScrollSnap = false;
-	static useContentEditable = !this.isIOS && !this.isAndroid;
+	static useContentEditable() {
+		return PS.prefs.formattextboxes ?? (!this.isIOS && !this.isAndroid);
+	}
 	static verticalHeaderWidth = VERTICAL_HEADER_WIDTH;
 	static scrollFrame: HTMLDivElement | null = null;
 	static scrollListeners: (() => void)[] = [];
-	static snapTimeout: ReturnType<typeof setTimeout> | null = null;
+	static snapTimeout: Timeout | null = null;
 	static snapFrame: number | null = null;
 	static snapStart: {
 		x: number, y: number,
@@ -410,6 +431,7 @@ export class PSView extends preact.Component {
 			document.documentElement.style.height = '100%';
 		}
 		PSView.updateScrollSnap();
+		if (PSView.narrowMode) PSView.jumpToRoom();
 	}
 	override componentWillUnmount() {
 		PSView.scrollFrame?.removeEventListener('scroll', PSView.handleFrameScroll);
@@ -452,7 +474,6 @@ export class PSView extends preact.Component {
 		if (this.scrollFrame) {
 			if (this.useScrollFrame()) {
 				this.scrollFrame.scrollLeft = Math.max(this.scrollFrame.scrollLeft, window.scrollX);
-				if (window.scrollX) window.scrollTo(0, window.scrollY);
 			} else if (this.scrollFrame.scrollLeft) {
 				this.scrollFrame.scrollLeft = 0;
 			}
@@ -562,6 +583,9 @@ export class PSView extends preact.Component {
 		if (dx < 0) return scrollX < NARROW_MODE_HEADER_WIDTH - 1;
 		if (dx > 0) return scrollX > 1;
 		return true;
+	}
+	static hasTextSelection() {
+		return window.getSelection()?.type === 'Range';
 	}
 	static clearSnap() {
 		if (this.snapTimeout) {
@@ -690,7 +714,8 @@ export class PSView extends preact.Component {
 		this.snapFrame = requestAnimationFrame(animate);
 	}
 	static startSnapGesture(x: number, y: number, target: EventTarget | null) {
-		if (!this.shouldJSSnap()) return;
+		if (!this.shouldJSSnap() || this.hasTextSelection()) return;
+		if ((target as HTMLInputElement)?.type === 'range') return;
 		this.clearSnap();
 		const now = performance.now();
 		this.snapStart = {
@@ -705,7 +730,16 @@ export class PSView extends preact.Component {
 		this.updateSnapDebug('start');
 	}
 	static moveSnapGesture(x: number, y: number) {
-		if (!this.shouldJSSnap() || !this.snapStart) return false;
+		if (!this.snapStart) return false;
+		if (!this.shouldJSSnap()) {
+			this.clearSnap();
+			return false;
+		}
+		if (this.hasTextSelection()) {
+			this.snapStart = null;
+			this.updateSnapDebug('text selection');
+			return false;
+		}
 		const start = this.snapStart;
 		const now = performance.now();
 		const dx = x - start.x;
@@ -743,7 +777,16 @@ export class PSView extends preact.Component {
 		return true;
 	}
 	static finishSnapGesture(x: number, y: number) {
-		if (!this.shouldJSSnap() || !this.snapStart) return;
+		if (!this.snapStart) return;
+		if (!this.shouldJSSnap()) {
+			this.clearSnap();
+			return;
+		}
+		if (this.hasTextSelection()) {
+			this.snapStart = null;
+			this.updateSnapDebug('text selection');
+			return;
+		}
 		const now = performance.now();
 		const dx = x - this.snapStart.x;
 		const dy = y - this.snapStart.y;
@@ -881,7 +924,7 @@ export class PSView extends preact.Component {
 		return null;
 	}
 	getCommandPreviewTextbox(elem: HTMLElement): HTMLElement | null {
-		const rooms = [PS.getRoom(elem), PS.room, PS.panel, PS.leftPanel, PS.rightPanel];
+		const rooms = [PS.getRoom(elem), PS.room, PS.baseRoom, PS.leftPanel, PS.rightPanel];
 		for (const room of rooms) {
 			if (!room || !(room.type === 'chat' || room.type === 'battle' || room.type === 'rooms')) {
 				continue;
@@ -1040,7 +1083,7 @@ export class PSView extends preact.Component {
 					let roomid = PS.router.extractRoomID(href);
 
 					// keep this in sync with .htaccess
-					const shortLinks = /^(rooms?suggestions?|suggestions?|adminrequests?|forgotpassword|bugs?(reports?)?|formatsuggestions|rules?|faq|credits?|privacy|contact|dex|(damage)?calc|insecure|replays?|devdiscord|smogdex|smogcord|forums?|trustworthy-dlc-link)$/;
+					const shortLinks = /^(rooms?suggestions?|suggestions?|adminrequests?|forgotpassword|bugs?(reports?)?|formatsuggestions|rules?|faq|credits?|privacy|contact|dex|(damage)?calc|insecure|replays?|devdiscord|smogdex|smogcord|forums?|trustworthy-dlc-link|oldclient|newclient)$/;
 					if (roomid === 'appeal' || roomid === 'appeals') roomid = 'view-help-request--appeal' as RoomID;
 					if (roomid === 'report') roomid = 'view-help-request--report' as RoomID;
 					if (roomid === 'requesthelp') roomid = 'view-help-request--other' as RoomID;
@@ -1107,7 +1150,10 @@ export class PSView extends preact.Component {
 				elem = elem.parentElement;
 			}
 			if (PS.room !== clickedRoom) {
-				if (clickedRoom) PS.room = clickedRoom;
+				if (clickedRoom) {
+					PS.room = clickedRoom;
+					if (!PS.isPopup(clickedRoom)) PS.baseRoom = clickedRoom;
+				}
 				PS.room.autoDismissNotifications();
 				PS.closePopupsAbove(clickedRoom);
 				PS.update();
@@ -1136,25 +1182,16 @@ export class PSView extends preact.Component {
 					}
 				}
 			}
-			if (!isNonEmptyTextInput) {
-				if (PS.room.onParentKeyDown?.(ev) === false) {
-					ev.stopImmediatePropagation();
-					ev.preventDefault();
-					return;
-				}
+			if (PS.room.onParentKeyDown?.(ev, isNonEmptyTextInput) === false) {
+				ev.stopImmediatePropagation();
+				ev.preventDefault();
+				return;
 			}
 			const modifierKey = ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey;
 			const altKey = !ev.ctrlKey && ev.altKey && !ev.metaKey && !ev.shiftKey;
 			const altShiftKey = !ev.ctrlKey && ev.altKey && !ev.metaKey && ev.shiftKey;
 			const shiftKey = !ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.shiftKey;
 			const kc = ev.keyCode;
-			if (altShiftKey && (kc === 37 || kc === 38)) { // alt + shift + left or up
-				PS.arrowKeysUsed = true;
-				PS.focusUnreadRoom('left');
-			} else if (altShiftKey && (kc === 39 || kc === 40)) { // alt + shift + right or down
-				PS.arrowKeysUsed = true;
-				PS.focusUnreadRoom('right');
-			}
 			if (altKey && kc === 38) { // alt + up
 				PS.arrowKeysUsed = true;
 				PS.focusUpRoom();
@@ -1183,14 +1220,20 @@ export class PSView extends preact.Component {
 
 			if (isNonEmptyTextInput) return;
 
-			if (altKey && kc === 37) { // alt + left
+			if (altShiftKey && (kc === 37 || kc === 38)) { // alt + shift + left or up
+				PS.arrowKeysUsed = true;
+				PS.focusUnreadRoom('left');
+			} else if (altShiftKey && (kc === 39 || kc === 40)) { // alt + shift + right or down
+				PS.arrowKeysUsed = true;
+				PS.focusUnreadRoom('right');
+			} else if (altKey && kc === 37) { // alt + left
 				PS.arrowKeysUsed = true;
 				PS.focusLeftRoom();
 			} else if (altKey && kc === 39) { // alt + right
 				PS.arrowKeysUsed = true;
 				PS.focusRightRoom();
 			} else if (shiftKey && kc === 37) { // shift + left
-				if (PS.leftPanelWidth === null) return;
+				if (PS.verticalTabs) return;
 				const curLoc = PS.room.location;
 				let newLoc = curLoc;
 				let newIndex: number | null = null;
@@ -1226,7 +1269,7 @@ export class PSView extends preact.Component {
 					PS.update();
 				}
 			} else if (shiftKey && kc === 39) { // shift + right
-				if (PS.leftPanelWidth === null) return;
+				if (PS.verticalTabs) return;
 				const curLoc = PS.room.location;
 				let newLoc = curLoc;
 				let newIndex: number | null = null;
@@ -1263,13 +1306,13 @@ export class PSView extends preact.Component {
 					PS.update();
 				}
 			} else if (shiftKey && kc === 38) { // shift + up
-				if (PS.prefs.onepanel !== 'vertical') return;
+				if (!PS.verticalTabs) return;
 				let newIndex = PS.rightRoomList.indexOf(PS.room.id) - 1;
 				if (newIndex < 0) newIndex = PS.rightRoomList.length - 1;
 				PS.moveRoom(PS.room, 'right', false, newIndex);
 				PS.update();
 			} else if (shiftKey && kc === 40) { // shift + down
-				if (PS.prefs.onepanel !== 'vertical') return;
+				if (!PS.verticalTabs) return;
 				let newIndex = PS.rightRoomList.indexOf(PS.room.id) + 1;
 				if (newIndex >= PS.rightRoomList.length - 1) newIndex = 0;
 				PS.moveRoom(PS.room, 'right', false, newIndex);
@@ -1327,8 +1370,12 @@ export class PSView extends preact.Component {
 				}
 			}
 			PS.alert(
-				`Sorry, we don't know what to do with that file.\n\nSupported file types:\n` +
-				`- images (to set your background)\n- downloaded replay files\n- team files`
+				TL`Sorry, we don't know what to do with that file.
+
+Supported file types:
+- images (to set your background)
+- downloaded replay files
+- team files`
 			);
 			PS.dragging = null;
 		});
@@ -1392,7 +1439,8 @@ export class PSView extends preact.Component {
 
 		if (window.getSelection?.()?.type === 'Range') return;
 		room.autoDismissNotifications();
-		PS.setFocus(room);
+		PS.queueFocus(room);
+		room.update(null);
 	};
 	handleClickOverlay = (ev: MouseEvent) => {
 		// iOS Safari bug, no global click events when tapping
@@ -1487,7 +1535,7 @@ export class PSView extends preact.Component {
 		return false;
 	}
 	componentDidCatch(err: Error) {
-		PS.mainmenu.caughtError = err.stack || err.message;
+		PS.mainmenu.caughtError = PSUtils.normalizeError(err);
 		this.setState({});
 	}
 	static containingRoomid(elem: HTMLElement) {
@@ -1508,24 +1556,19 @@ export class PSView extends preact.Component {
 		BattleTooltips.hideTooltip();
 	}
 	static posStyle(room: PSRoom) {
-		if (PS.leftPanelWidth === null) {
-			// vertical mode
-			if (room === PS.panel) {
-				// const minWidth = Math.min(500, Math.max(320, window.innerWidth - 9));
-				return { top: '30px', left: `${PSView.verticalHeaderWidth}px`, minWidth: `none` };
-			}
-		} else if (PS.leftPanelWidth === 0) {
-			// one panel visible
-			if (room === PS.panel) return {};
-		} else {
-			// both panels visible
-			if (room === PS.leftPanel) return { width: `${PS.leftPanelWidth}px`, right: 'auto' };
-			if (room === PS.rightPanel) return { top: `56px`, left: `${PS.leftPanelWidth + 1}px` };
+		const left = PS.verticalTabs ? PSView.verticalHeaderWidth : 0;
+		const top = PS.verticalTabs ? '30px' : undefined;
+		if (!PS.leftPanelWidth) {
+			if (room === PS.getPanel()) return { top, left };
+		} else if (room === PS.leftPanel) {
+			return { top, left, width: PS.leftPanelWidth, right: 'auto' };
+		} else if (room === PS.rightPanel) {
+			return { top, left: left + PS.leftPanelWidth + 1 };
 		}
 
 		return { display: 'none' };
 	}
-	static getPopupStyle(room: PSRoom, width?: number | 'auto', fullSize?: boolean): any {
+	static getPopupStyle(room: PSRoom, maxWidth?: number | 'auto', fullSize?: boolean): any {
 		if (fullSize) {
 			return { width: '90%', maxHeight: '90%', maxWidth: 'none', position: 'relative', margin: '5vh auto 0' };
 		}
@@ -1538,10 +1581,9 @@ export class PSView extends preact.Component {
 		}
 
 		if (!room.parentElem || !source) {
-			return { maxWidth: width || 480 };
+			return { maxWidth: maxWidth || 480 };
 		}
 		if (!room.width || !room.height) {
-			room.focusNextUpdate = true;
 			// dimensions unknown; render hidden at top-left so width/height can be grabbed
 			// next render will be able to calculate position
 			return {
@@ -1550,7 +1592,7 @@ export class PSView extends preact.Component {
 				margin: 0,
 				top: 0,
 				left: 0,
-				...(width ? { maxWidth: typeof width === 'number' ? width - 2 : width } : {}),
+				...(maxWidth ? { maxWidth: typeof maxWidth === 'number' ? maxWidth - 2 : maxWidth } : {}),
 			};
 		}
 		// nonmodal popup: should be positioned near source element
@@ -1565,8 +1607,11 @@ export class PSView extends preact.Component {
 		const isFixed = room.location !== 'popup';
 		const offsetLeft = isFixed || this.useScrollFrame() ? 0 : window.scrollX;
 		const offsetTop = isFixed ? 0 : window.scrollY;
-		const availableWidth = document.documentElement.clientWidth + offsetLeft;
-		const availableHeight = document.documentElement.clientHeight;
+
+		// overlay might have a scrollbar, which changes the available space
+		const overlay = isFixed ? document.getElementById(`room-${room.id}`)?.parentElement : null;
+		const availableWidth = (overlay?.clientWidth || document.documentElement.clientWidth) + offsetLeft;
+		const availableHeight = overlay?.clientHeight || document.documentElement.clientHeight;
 
 		const sourceWidth = source.width;
 		const sourceHeight = source.height;
@@ -1574,7 +1619,7 @@ export class PSView extends preact.Component {
 		const sourceLeft = source.left + offsetLeft;
 
 		const height = room.height;
-		width = width || room.width;
+		const width = room.width;
 
 		if (room.rightPopup) {
 
@@ -1587,7 +1632,7 @@ export class PSView extends preact.Component {
 				style.top = Math.max(0, availableHeight - height);
 			}
 			const popupLeft = sourceLeft + sourceWidth;
-			if (width !== 'auto' && popupLeft + width > availableWidth) {
+			if (popupLeft + width > availableWidth) {
 				// can't fit, give up and put it in the normal place
 				style = {
 					position: 'absolute',
@@ -1613,7 +1658,7 @@ export class PSView extends preact.Component {
 			}
 
 			const availableAlignedWidth = availableWidth - sourceLeft;
-			if (width !== 'auto' && availableAlignedWidth < width + 10) {
+			if (availableAlignedWidth < width + 10) {
 				// while `right: 10` would be simpler, it doesn't work if there is horizontal scrolling,
 				// like in the mobile layout
 				style.left = Math.max(availableWidth - width - 10, offsetLeft);
@@ -1624,7 +1669,7 @@ export class PSView extends preact.Component {
 		}
 
 		// -2 to exclude 1px border on each side
-		if (width) style.maxWidth = typeof width === 'number' ? width - 2 : width;
+		if (maxWidth) style.maxWidth = typeof maxWidth === 'number' ? maxWidth - 2 : maxWidth;
 
 		return style;
 	}
@@ -1638,9 +1683,10 @@ export class PSView extends preact.Component {
 	}
 	renderDebugMenu() {
 		if (PSView.debugMenu === 'panels') {
-			return `room: ${JSON.stringify(PS.room?.id)}\n` +
+			return `room: ${JSON.stringify(PS.room?.id)} (connected: ${JSON.stringify(PS.room?.connected)}) (connectMode: ${JSON.stringify(PS.room?.connectMode)})\n` +
+				`baseRoom: ${JSON.stringify(PS.baseRoom?.id)}\n` +
 				`onepanel: ${JSON.stringify(PS.prefs.onepanel)}, leftPanelWidth: ${JSON.stringify(PS.leftPanelWidth)}\n` +
-				`panel: ${JSON.stringify(PS.panel?.id)}, left: ${JSON.stringify(PS.leftPanel?.id)}, right: ${JSON.stringify(PS.rightPanel?.id)}\n` +
+				`panel: ${JSON.stringify(PS.getPanel()?.id)}, left: ${JSON.stringify(PS.leftPanel?.id)}, right: ${JSON.stringify(PS.rightPanel?.id)}\n` +
 				`popups: ${JSON.stringify(PS.popups)}`;
 		}
 		return null;
@@ -1670,7 +1716,7 @@ export class PSView extends preact.Component {
 }
 
 export class ReconnectTimer extends preact.Component {
-	timer: ReturnType<typeof setInterval> | null = null;
+	timer: Timeout | null = null;
 	override componentDidMount() {
 		this.timer = setInterval(() => this.forceUpdate(), 1000);
 	}
@@ -1687,7 +1733,7 @@ export class ReconnectTimer extends preact.Component {
 
 export function PSIcon(
 	props: { pokemon: string | Pokemon | ServerPokemon | Dex.PokemonSet | null } |
-		{ item: string | null } | { type: string, b?: boolean, new?: boolean, tera?: boolean } |
+		{ item: string | null } | { type: string, b?: boolean, new?: boolean, tera?: boolean, hideAlt?: boolean } |
 		{ category: string } | { gender: string }
 ) {
 	if ('pokemon' in props) {
@@ -1697,39 +1743,41 @@ export function PSIcon(
 		return <span class="itemicon" style={Dex.getItemIcon(props.item)} />;
 	}
 	if ('type' in props) {
-		let type = Dex.types.get(props.type).name;
-		if (!type) type = '???';
+		const type = Dex.types.get(props.type);
+		const typeName = type.name || '???';
 		if (props.new) {
-			return <span class={`typeicon typeicon-${type}${props.tera ? ' tera' : ''}`}>{type}</span>;
+			return <span class={`typeicon typeicon-${typeName}${props.tera ? ' tera' : ''}`}>{TL(type)}</span>;
 		}
-		let sanitizedType = type.replace(/\?/g, '%3f');
+		const sanitizedType = typeName.replace(/\?/g, '%3f');
 		return <img
-			src={`${Dex.resourcePrefix}sprites/types/${sanitizedType}.png`} alt={type}
+			src={`${Dex.resourcePrefix}sprites/types/${sanitizedType}.png`}
+			alt={props.hideAlt ? '' : TL.type[typeName] || typeName}
 			height="14" width="32" class={`pixelated${props.b ? ' b' : ''}`} style="vertical-align:middle"
 		/>;
 	}
 	if ('category' in props) {
 		const categoryID = toID(props.category);
-		let sanitizedCategory = '';
+		let categoryName = '';
 		switch (categoryID) {
 		case 'physical':
 		case 'special':
 		case 'status':
-			sanitizedCategory = categoryID.charAt(0).toUpperCase() + categoryID.slice(1);
+			categoryName = categoryID.charAt(0).toUpperCase() + categoryID.slice(1);
 			break;
 		default:
-			sanitizedCategory = 'undefined';
+			categoryName = 'undefined';
 			break;
 		}
 		return <img
-			src={`${Dex.resourcePrefix}sprites/categories/${sanitizedCategory}.png`} alt={sanitizedCategory}
+			src={`${Dex.resourcePrefix}sprites/categories/${categoryName}.png`}
+			alt={TL.tag[categoryID] || categoryName}
 			height="14" width="32" class="pixelated" style="vertical-align:middle"
 		/>;
 	}
 	if ('gender' in props) {
 		return <img
 			src={`${Dex.resourcePrefix}sprites/misc/gender-${props.gender.toLowerCase()}.png`}
-			width={18} height={18} alt={props.gender} style="margin-top: -1px; filter: grayscale(30%)"
+			width={18} height={18} alt={TL.gender[props.gender] || props.gender} style="margin-top: -1px; filter: grayscale(30%)"
 		/>;
 	}
 	return null!;

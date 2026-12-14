@@ -8,14 +8,15 @@
 import { PS, PSRoom, type RoomID, type Team } from "./client-main";
 import { PSPanelWrapper, PSRoomPanel } from "./panels";
 import { PSTeambuilder, TeamBox } from "./panel-teamdropdown";
-import { Dex, PSUtils, toID, type ID } from "./battle-dex";
+import { Dex, PSUtils, TL, toID, type ID } from "./battle-dex";
 import { Teams } from "./battle-teams";
 import { BattleLog } from "./battle-log";
 import { TeamEditorState } from "./battle-team-editor";
-import { PSTextarea } from "./panel-chat";
 
 const ADD_FORMAT_FOLDER_VALUE = '+';
 const ADD_FOLDER_VALUE = '++';
+const TEAM_RENDER_BATCH = 50;
+const TEAM_ROW_HEIGHT_ESTIMATE = 53;
 
 class TeambuilderRoom extends PSRoom {
 	readonly DEFAULT_FORMAT = Dex.modid;
@@ -31,7 +32,10 @@ class TeambuilderRoom extends PSRoom {
 	curFolderKeep = '';
 	searchTerms: string[] = [];
 	exportMode: boolean | 'partial' = false;
+	exportReadable = false;
 	exportCode: string | null = null;
+	exportDirty = false;
+	exportKey = 0;
 	pendingTeamScrollRestore: { key: string, top: number } | null = null;
 
 	preserveTeamScroll(team: Team | undefined, elem?: HTMLElement | null) {
@@ -45,17 +49,19 @@ class TeambuilderRoom extends PSRoom {
 	override clientCommands = this.parseClientCommands({
 		'newteam'(target) {
 			const isBox = ` ${target} `.includes(' box ');
+			const team = this.createTeam(null, isBox);
 			if (` ${target} `.includes(' bottom ')) {
-				PS.teams.push(this.createTeam(null, isBox));
+				PS.teams.push(team);
 			} else {
-				PS.teams.unshift(this.createTeam(null, isBox));
+				PS.teams.unshift(team);
 			}
 			PS.teams.save();
 			this.update(null);
+			PS.join(`team-${team.key}` as RoomID);
 		},
 		'deleteteam'(target) {
 			const team = PS.teams.byKey[target];
-			if (!team) return this.errorReply(`Team not found: ${target}`);
+			if (!team) return this.errorReply(TL`Team not found: ${target}`);
 
 			PS.teams.delete(team);
 			PS.teams.save();
@@ -63,7 +69,7 @@ class TeambuilderRoom extends PSRoom {
 		},
 		'copyteam'(target, cmd, elem) {
 			const team = PS.teams.byKey[target];
-			if (!team) return this.errorReply(`Team not found: ${target}`);
+			if (!team) return this.errorReply(TL`Team not found: ${target}`);
 
 			const teamElem = elem?.closest('li')?.querySelector<HTMLElement>('a.team');
 			this.preserveTeamScroll(team, teamElem);
@@ -74,7 +80,7 @@ class TeambuilderRoom extends PSRoom {
 		},
 		'pasteteamabove,moveteamabove'(target, cmd, elem) {
 			const team = PS.teams.byKey[target];
-			if (target !== '-' && !team) return this.errorReply(`Team not found: ${target}`);
+			if (target !== '-' && !team) return this.errorReply(TL`Team not found: ${target}`);
 
 			const index = team ? PS.teams.list.indexOf(team) : PS.teams.list.length;
 			const folder = this.curFolder?.endsWith('/') ? this.curFolder.slice(0, -1) : '';
@@ -96,7 +102,7 @@ class TeambuilderRoom extends PSRoom {
 		},
 		'createfolder'(name, cmd, elem) {
 			if (!name) {
-				PS.prompt("Folder name?", { parentElem: elem, okButton: "Create" }).then(newName => {
+				PS.prompt(TL`Folder name?`, { parentElem: elem, okButton: TL`[Create]` }).then(newName => {
 					newName = (newName || '').trim();
 					if (!newName) return;
 
@@ -106,28 +112,29 @@ class TeambuilderRoom extends PSRoom {
 			}
 
 			if (name.includes('/') || name.includes('\\')) {
-				this.errorReply("Names can't contain slashes, since they're used as a folder separator.");
+				this.errorReply(TL`Names can't contain slashes, since they're used as a folder separator.`);
 				name = name.replace(/[\\/]/g, '');
 			}
 			if (name.includes('|')) {
-				this.errorReply("Names can't contain the character |, since they're used for storing teams.");
+				this.errorReply(TL`Names can't contain the character |, since they're used for storing teams.`);
 				name = name.replace(/\|/g, '');
 			}
 
 			this.curFolderKeep = `${name}/`;
 			this.curFolder = `${name}/`;
+			this.resetExport();
 			this.update(null);
 		},
 		'renamefolder'(name) {
-			if (!name) return this.errorReply('New name required');
-			if (!this.curFolder.endsWith('/')) return this.errorReply('Not in a folder');
+			if (!name) return this.errorReply(TL`New name required`);
+			if (!this.curFolder.endsWith('/')) return this.errorReply(TL`Not in a folder`);
 
 			if (name.includes('/') || name.includes('\\')) {
-				PS.alert("Names can't contain slashes, since they're used as a folder separator.");
+				PS.alert(TL`Names can't contain slashes, since they're used as a folder separator.`);
 				name = name.replace(/[\\/]/g, '');
 			}
 			if (name.includes('|')) {
-				PS.alert("Names can't contain the character |, since they're used for storing teams.");
+				PS.alert(TL`Names can't contain the character |, since they're used for storing teams.`);
 				name = name.replace(/\|/g, '');
 			}
 
@@ -138,11 +145,12 @@ class TeambuilderRoom extends PSRoom {
 			}
 			if (this.curFolderKeep === this.curFolder) this.curFolderKeep = `${name}/`;
 			this.curFolder = `${name}/`;
+			this.resetExport();
 			PS.teams.save();
 			this.update(null);
 		},
 		'deletefolder'() {
-			if (!this.curFolder.endsWith('/')) return this.errorReply('Not in a folder');
+			if (!this.curFolder.endsWith('/')) return this.errorReply(TL`Not in a folder`);
 
 			const oldFolder = this.curFolder.slice(0, -1);
 			for (const team of PS.teams.list) {
@@ -151,11 +159,12 @@ class TeambuilderRoom extends PSRoom {
 			}
 			if (this.curFolderKeep === this.curFolder) this.curFolderKeep = '';
 			this.curFolder = '';
+			this.resetExport();
 			PS.teams.save();
 			this.update(null);
 		},
 		'convertfoldertoprefix'() {
-			if (!this.curFolder.endsWith('/')) return this.errorReply('Not in a folder');
+			if (!this.curFolder.endsWith('/')) return this.errorReply(TL`Not in a folder`);
 
 			const oldFolder = this.curFolder.slice(0, -1);
 			for (const team of PS.teams.list) {
@@ -165,12 +174,13 @@ class TeambuilderRoom extends PSRoom {
 			}
 			if (this.curFolderKeep === this.curFolder) this.curFolderKeep = '';
 			this.curFolder = '';
+			this.resetExport();
 			PS.teams.save();
 			this.update(null);
 		},
 	});
 	override sendDirect(msg: string): void {
-		PS.alert(`Unrecognized command: ${msg}`);
+		PS.alert(TL`Unrecognized command: ${msg}`);
 	}
 
 	setExportMode(exportMode: boolean) {
@@ -179,7 +189,17 @@ class TeambuilderRoom extends PSRoom {
 
 		if (newExportMode === this.exportMode) return;
 		this.exportMode = newExportMode;
+		this.exportReadable = false;
 		this.exportCode = null;
+		this.exportDirty = false;
+		this.exportKey++;
+	}
+	resetExport() {
+		if (!this.exportMode) return;
+		this.exportMode = this.searchTerms.length || this.curFolder ? 'partial' : true;
+		this.exportCode = null;
+		this.exportDirty = false;
+		this.exportKey++;
 	}
 	createTeam(copyFrom?: Team | null, isBox = false): Team {
 		if (copyFrom) {
@@ -210,14 +230,28 @@ class TeambuilderRoom extends PSRoom {
 		if (!value) {
 			this.searchTerms = [];
 		} else {
-			this.searchTerms = value.split(",").map(q => q.trim().toLowerCase());
+			this.searchTerms = value.split(",").map(q => q.trim().toLowerCase()).filter(Boolean);
 		}
+		this.resetExport();
 	};
-	matchesSearch = (team: Team) => {
-		if (this.searchTerms.length === 0) return true;
-		const normalized = team.packedTeam.toLowerCase();
-		return this.searchTerms.every(term => normalized.includes(term));
-	};
+	/** Title/format prefix: 0, title/format substring: 1, other matches: 2, no match: -1 */
+	getSearchRank(team: Team) {
+		const title = team.name.toLowerCase();
+		const formattedTitle = toID(team.format + team.name);
+		const packedTeam = team.packedTeam.toLowerCase();
+		let rank = 2;
+		for (const term of this.searchTerms) {
+			const termID = toID(term);
+			if (title.startsWith(term) || (termID && formattedTitle.startsWith(termID))) {
+				rank = 0;
+			} else if (title.includes(term) || (termID && formattedTitle.includes(termID))) {
+				rank = Math.min(rank, 1);
+			} else if (!packedTeam.includes(term)) {
+				return -1;
+			}
+		}
+		return rank;
+	}
 }
 
 class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
@@ -226,12 +260,42 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 	static readonly Model = TeambuilderRoom;
 	static readonly icon = <i class="fa fa-pencil-square-o" aria-hidden></i>;
 	static readonly title = 'Teambuilder';
+	static getTitle() {
+		return TL`Teambuilder`;
+	}
 	mobileFormatFolderButton: HTMLButtonElement | null = null;
+	backupCopiedTimeout: Timeout | null = null;
+	teamList: Team[] = [];
+	teamListFocusIndex = -1;
+	/** number of rows actually rendered */
+	teamRenderLimit = TEAM_RENDER_BATCH;
+	teamRowCount = 0;
+	teamListFilter = '';
+	resetTeamScroll = false;
+	teamFocusScrollPending = false;
+	teamScrollFrame = 0;
+	override componentDidMount() {
+		super.componentDidMount();
+		this.props.room.onParentKeyDown = this.keyDownFind;
+	}
 	override componentDidUpdate() {
 		super.componentDidUpdate();
+		if (this.resetTeamScroll) {
+			this.resetTeamScroll = false;
+			const pane = this.base?.querySelector('.teampane');
+			if (pane) pane.scrollTop = 0;
+		}
+		this.handleTeamScroll();
+		const scrollFocus = this.teamFocusScrollPending;
+		this.teamFocusScrollPending = false;
 		const room = this.props.room;
 		const restore = room.pendingTeamScrollRestore;
-		if (!restore) return;
+		if (!restore) {
+			if (scrollFocus && this.teamListFocusIndex >= 0) {
+				this.base?.querySelector('.teamlist li.keyboard-focus .team')?.scrollIntoView({ block: 'nearest' });
+			}
+			return;
+		}
 		room.pendingTeamScrollRestore = null;
 
 		const teamElem = this.base!.querySelector<HTMLAnchorElement>(`a.team[href="team-${restore.key}"]`);
@@ -244,6 +308,62 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		} else {
 			window.scrollBy(0, dy);
 		}
+	}
+	override componentWillUnmount() {
+		super.componentWillUnmount();
+		this.props.room.onParentKeyDown = null;
+		if (this.backupCopiedTimeout) clearTimeout(this.backupCopiedTimeout);
+		if (this.teamScrollFrame) cancelAnimationFrame(this.teamScrollFrame);
+	}
+	handleTeamScroll = () => {
+		if (this.teamScrollFrame) return;
+		this.teamScrollFrame = requestAnimationFrame(() => {
+			this.teamScrollFrame = 0;
+			this.extendTeamList();
+		});
+	};
+	extendTeamList() {
+		const pane = this.base?.querySelector<HTMLElement>('.teampane');
+		const spacer = pane?.querySelector<HTMLElement>('.teamlist-spacer');
+		if (!pane?.clientHeight || !spacer) return;
+
+		// we want to render up to one screenful below current visible area
+		/** distance from top of rendered area to one screenful below current visible area */
+		const remaining = pane.getBoundingClientRect().top + pane.clientHeight * 2 - spacer.getBoundingClientRect().top;
+		if (remaining < 0) return;
+		const extra = Math.max(TEAM_RENDER_BATCH, Math.ceil(remaining / TEAM_ROW_HEIGHT_ESTIMATE));
+		const limit = Math.min(this.teamRowCount, this.teamRenderLimit + extra);
+		if (limit <= this.teamRenderLimit) return;
+		this.teamRenderLimit = limit;
+		this.forceUpdate();
+	}
+	focusTeamList = (ev: FocusEvent) => {
+		const row = (ev.target as HTMLElement).closest<HTMLElement>('li[data-teamindex]');
+		if (!row || Number(row.dataset.teamindex) < this.teamRenderLimit - 10) return;
+
+		// focus has reached the last ten rows, render another 50
+		if (this.teamRenderLimit >= this.teamRowCount) return;
+		this.teamRenderLimit = Math.min(this.teamRowCount, this.teamRenderLimit + TEAM_RENDER_BATCH);
+		this.forceUpdate();
+	};
+	getTeamRenderLimit(teams: (Team | null)[]) {
+		const room = this.props.room;
+		const filter = JSON.stringify([room.curFolder, room.searchTerms]);
+		if (filter !== this.teamListFilter) {
+			this.teamListFilter = filter;
+			this.teamRenderLimit = TEAM_RENDER_BATCH;
+			this.resetTeamScroll = true;
+		}
+		this.teamRowCount = teams.length;
+		if (PS.dragging?.type === 'team') this.teamRenderLimit = teams.length;
+		const focusedTeam = this.teamList[this.teamListFocusIndex];
+		const restoreKey = room.pendingTeamScrollRestore?.key;
+		const requiredIndex = Math.max(
+			teams.indexOf(focusedTeam),
+			restoreKey ? teams.findIndex(team => team?.key === restoreKey) : -1
+		);
+		this.teamRenderLimit = Math.max(this.teamRenderLimit, requiredIndex + TEAM_RENDER_BATCH);
+		return Math.min(this.teamRenderLimit, teams.length);
 	}
 	clickFolder = (e: MouseEvent) => {
 		const room = this.props.room;
@@ -270,6 +390,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 			return;
 		}
 		room.curFolder = folder;
+		room.resetExport();
 		this.forceUpdate();
 	};
 	addFormatFolder = (ev: Event) => {
@@ -279,6 +400,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		if (!folder) return;
 		room.curFolderKeep = folder;
 		room.curFolder = folder;
+		room.resetExport();
 		button.value = '';
 		this.forceUpdate();
 	};
@@ -303,6 +425,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 			return;
 		}
 		room.curFolder = value;
+		room.resetExport();
 		this.forceUpdate();
 	};
 	/** undefined: not dragging, null: dragging a new team */
@@ -353,6 +476,13 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		PS.teams.list.splice(iOver, 0, draggedTeam);
 		this.forceUpdate();
 	};
+	dragStartTeam = () => {
+		this.forceUpdate();
+	};
+	dragEndTeam = () => {
+		PS.dragging = null;
+		this.forceUpdate();
+	};
 	dragEnterFolder = (ev: DragEvent) => {
 		const value = (ev.currentTarget as HTMLElement)?.getAttribute('data-value') || null;
 		if (value === null || PS.dragging?.type !== 'team') return;
@@ -385,7 +515,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 			try {
 				sets = Teams.import(result);
 			} catch {
-				PS.alert(`Your file "${file.name}" is not a valid team.`);
+				PS.alert(TL`Your file "${file.name}" is not a valid team.`);
 				return null;
 			}
 			let format = '';
@@ -461,16 +591,75 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		}
 		return !!this.addDraggedTeam(ev, (PS.rooms['teambuilder'] as TeambuilderRoom)?.curFolder) || draggingTeam;
 	}
-	updateSearch = (ev: KeyboardEvent) => {
+	updateSearch = (ev: Event) => {
 		const target = ev.currentTarget as HTMLInputElement;
 		this.props.room.updateSearch(target.value);
+		this.teamListFocusIndex = this.props.room.searchTerms.length ? 0 : -1;
+		this.teamFocusScrollPending = true;
 		this.forceUpdate();
 	};
-	clearSearch = () => {
-		const target = this.base!.querySelector<HTMLInputElement>('input[type="search"]');
-		if (!target) return;
-		target.value = '';
-		this.props.room.updateSearch('');
+	blurSearch = () => {
+		this.teamListFocusIndex = -1;
+		this.forceUpdate();
+	};
+	keyDownFind = (ev: KeyboardEvent) => {
+		if (ev.defaultPrevented || ev.isComposing) return;
+		if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey || ev.keyCode !== 70) return;
+		const search = this.base?.querySelector<HTMLInputElement>('input[type="search"]');
+		if (!search || document.activeElement === search) return;
+		search.focus();
+		search.select();
+		return false;
+	};
+	keyDownSearch = (ev: KeyboardEvent) => {
+		if (ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey || ev.isComposing) return;
+		if (ev.keyCode === 38) { // up
+			const minIndex = this.props.room.searchTerms.length && this.teamList.length ? 0 : -1;
+			this.teamListFocusIndex = Math.max(this.teamListFocusIndex - 1, minIndex);
+			this.teamFocusScrollPending = true;
+			this.forceUpdate();
+			ev.preventDefault();
+		} else if (ev.keyCode === 40) { // down
+			this.teamListFocusIndex = Math.min(this.teamListFocusIndex + 1, this.teamList.length - 1);
+			this.teamFocusScrollPending = true;
+			this.forceUpdate();
+			ev.preventDefault();
+		} else if (ev.keyCode === 13) { // enter
+			ev.preventDefault();
+			ev.stopImmediatePropagation();
+			const team = this.teamList[this.teamListFocusIndex];
+			if (!team) return;
+			PS.join(`team-${team.key}` as RoomID);
+		}
+	};
+	changeExportReadable = (ev: Event) => {
+		const room = this.props.room;
+		room.exportReadable = (ev.currentTarget as HTMLInputElement).checked;
+		room.resetExport();
+		if (this.backupCopiedTimeout) {
+			clearTimeout(this.backupCopiedTimeout);
+			this.backupCopiedTimeout = null;
+		}
+		this.forceUpdate();
+	};
+	updateExportDirty = (ev: Event) => {
+		const room = this.props.room;
+		const exportDirty = (ev.currentTarget as HTMLTextAreaElement).value !== room.exportCode;
+		if (exportDirty === room.exportDirty) return;
+		room.exportDirty = exportDirty;
+		this.forceUpdate();
+	};
+	copyBackup = () => {
+		const textbox = this.base!.querySelector<HTMLTextAreaElement>('textarea[name="import"]');
+		if (!textbox) return;
+		textbox.select();
+		document.execCommand('copy');
+		if (this.backupCopiedTimeout) clearTimeout(this.backupCopiedTimeout);
+		this.backupCopiedTimeout = setTimeout(() => {
+			this.backupCopiedTimeout = null;
+			this.forceUpdate();
+		}, 3000);
+		this.forceUpdate();
 	};
 	renderFolder(value: string) {
 		const { room } = this.props;
@@ -481,21 +670,21 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 			// folder
 			children = [
 				<i class={`fa ${folderOpenIcon}${value === '/' ? '-o' : ''}`}></i>,
-				value.slice(0, -1) || '(uncategorized)',
+				value.slice(0, -1) || TL`(uncategorized)`,
 			];
 		} else if (value === '') {
 			children = [
-				<em>(all)</em>,
+				<em>{TL`(all)`}</em>,
 			];
 		} else if (value === '++') {
 			children = [
 				<i class="fa fa-plus" aria-hidden></i>,
-				<em>(add folder)</em>,
+				<em>{TL`[(add folder)]`}</em>,
 			];
 		} else {
 			children = [
 				<i class={`fa ${folderOpenIcon}-o`}></i>,
-				value.slice(4) || '(uncategorized)',
+				value.slice(4) || TL`(uncategorized)`,
 			];
 		}
 
@@ -532,7 +721,6 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		for (const team of PS.teams.list) {
 			if (team.teamid) uploadedTeams[team.teamid] = team;
 		}
-		const notLoadedTeamRegex = /^[^|]*\|\|\|\|\|\|\|\|\|\|\|(?:\][^|]*\|\|\|\|\|\|\|\|\|\|\|)*$/;
 		// const visibleTeams = this.visibleTeams();
 		// alert(`${teams.length} teams imported, ${visibleTeams.length} teams visible now`);
 		PS.teams.list = [];
@@ -541,7 +729,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 			const uploadedTeam = team.teamid ? uploadedTeams[team.teamid] : null;
 			if (uploadedTeam?.uploaded) {
 				team.uploaded = uploadedTeam.uploaded;
-				team.uploaded.notLoaded = notLoadedTeamRegex.test(team.packedTeam);
+				team.uploaded.notLoaded = PS.teams.isUnloadedTeam(team.packedTeam);
 			}
 			if (uploadedTeam?.uploadedPackedTeam !== undefined) {
 				team.uploadedPackedTeam = uploadedTeam.uploadedPackedTeam;
@@ -561,7 +749,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		const elem = ev.currentTarget as HTMLElement;
 		ev.stopImmediatePropagation();
 		ev.preventDefault();
-		PS.prompt(`Rename \`\`${oldFolder}\`\` to?`, { defaultValue: oldFolder, okButton: "Rename", parentElem: elem }).then(name => {
+		PS.prompt(TL`Rename \`\`${oldFolder}\`\` to?`, { defaultValue: oldFolder, okButton: TL`[Rename]`, parentElem: elem }).then(name => {
 			name = (name || '').trim();
 			if (!name) return;
 			if (name === oldFolder) return;
@@ -575,8 +763,8 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		const elem = ev.currentTarget as HTMLElement;
 		ev.stopImmediatePropagation();
 		ev.preventDefault();
-		PS.confirm(`Delete \`\`${oldFolder}\`\`? (doesn't delete teams)`, {
-			okButton: "Delete", otherButtons: <button class="button" data-cmd="/closeand /inopener /convertfoldertoprefix">Convert to prefix</button>,
+		PS.confirm(TL`Delete \`\`${oldFolder}\`\`? (doesn't delete teams)`, {
+			okButton: TL`[Delete]`, otherButtons: <button class="button" data-cmd="/closeand /inopener /convertfoldertoprefix">{TL`[Convert to prefix]`}</button>,
 			parentElem: elem,
 		}).then(result => {
 			if (result) room.send(`/deletefolder`, elem);
@@ -639,7 +827,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 				name="format" value="" data-selecttype="teambuilder"
 				class="selectFolder" data-href="/formatdropdown" onChange={this.addFormatFolder}
 			>
-				<i class="fa fa-plus" aria-hidden></i><em>(add format folder)</em>
+				<i class="fa fa-plus" aria-hidden></i><em>{TL`[(add format folder)]`}</em>
 			</button></div>,
 		];
 
@@ -655,9 +843,9 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 					renderedFolders.push(...renderedFormatFolders);
 					renderedFormatFolders = [];
 					renderedFolders.push(<div class="foldersep"></div>);
-					renderedFolders.push(<div class="folder"><h3>Folders</h3></div>);
+					renderedFolders.push(<div class="folder"><h3>{TL`Folders`}</h3></div>);
 				} else {
-					renderedFolders.push(<div class="folder"><h3>Gen {gen}</h3></div>);
+					renderedFolders.push(<div class="folder"><h3>{TL`Gen ${gen}`}</h3></div>);
 				}
 			}
 			renderedFolders.push(this.renderFolder(format));
@@ -684,7 +872,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		for (const folder of this.getFolderList()) {
 			if (folder.endsWith('/')) {
 				renderedFolders.push(
-					<option value={folder}>{folder.slice(0, -1) || 'Teams not in any folders'}</option>
+					<option value={folder}>{folder.slice(0, -1) || TL`Teams not in any folders`}</option>
 				);
 			} else {
 				const gen = parseInt(folder.charAt(3), 10);
@@ -692,7 +880,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 				if (!group.length) gens.push(gen);
 				group.push(
 					<option value={folder}>
-						{BattleLog.formatName(folder)}{folder.length <= 4 ? ' (uncategorized)' : ''}
+						{BattleLog.formatName(folder)}{folder.length <= 4 ? ` ${TL`(uncategorized)`}` : ''}
 					</option>
 				);
 			}
@@ -700,15 +888,15 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 
 		return <>
 			<select class="select teambuilder-folder-select" value={room.curFolder} onChange={this.changeMobileFolder}>
-				<option value="">All teams</option>
+				<option value="">{TL`All teams`}</option>
 				{gens.map(gen => (
-					<optgroup label={`Gen ${gen}`}>
+					<optgroup label={TL`Gen ${gen}`}>
 						{formatGroups[gen]}
 					</optgroup>
 				))}
-				<option value={ADD_FORMAT_FOLDER_VALUE}>(add format folder)</option>
-				{renderedFolders.length ? <optgroup label="Folders">{renderedFolders}</optgroup> : null}
-				<option value={ADD_FOLDER_VALUE}>(add folder)</option>
+				<option value={ADD_FORMAT_FOLDER_VALUE}>{TL`[(add format folder)]`}</option>
+				{renderedFolders.length ? <optgroup label={TL`Folders`}>{renderedFolders}</optgroup> : null}
+				<option value={ADD_FOLDER_VALUE}>{TL`[(add folder)]`}</option>
 			</select>
 			<button
 				name="format" value="" data-selecttype="teambuilder"
@@ -734,8 +922,12 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		}
 		if (!room.searchTerms.length) return teams;
 
-		const filteredTeams = teams.filter(team => !team || room.matchesSearch(team));
-		return filteredTeams;
+		const matches: (Team | null)[][] = [[], [], []];
+		for (const team of teams) {
+			const rank = team ? room.getSearchRank(team) : 2;
+			if (rank >= 0) matches[rank].push(team);
+		}
+		return matches[0].concat(matches[1], matches[2]);
 	}
 	cancelClipboard = () => {
 		TeamEditorState.clipboard = null;
@@ -759,35 +951,54 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 
 		let filterFolder: string | null = null;
 		let filterFormat: string | null = null;
-		let teamTerm = 'team';
+		let newTeamLabel = TL`[New team]`;
 		if (room.curFolder) {
 			if (room.curFolder.endsWith('/')) {
 				filterFolder = room.curFolder.slice(0, -1);
-				teamTerm = 'team in folder';
+				newTeamLabel = TL`[New team in folder]`;
 			} else {
 				filterFormat = room.curFolder;
-				if (filterFormat !== Dex.modid) teamTerm = BattleLog.formatName(filterFormat) + ' team';
+				if (filterFormat !== Dex.modid) newTeamLabel = TL`[New ${BattleLog.formatName(filterFormat)} team]`;
 			}
 		}
 
 		const filteredTeams = this.visibleTeams(teams);
-		const filteredTeamCount = filteredTeams.filter(Boolean).length;
+		this.teamList = filteredTeams.filter((team): team is Team => !!team);
+		this.teamListFocusIndex = Math.min(this.teamListFocusIndex, this.teamList.length - 1);
+		const focusedTeam = this.teamList[this.teamListFocusIndex];
+		const filteredTeamCount = this.teamList.length;
 
 		if (room.exportMode) {
+			const exportedTeams = filteredTeams.filter(Boolean) as Team[];
 			return <div class="teampane">
 				<p>
 					<button data-cmd="/backup" class="button">
-						<i class="fa fa-caret-left" aria-hidden></i> Back
+						<i class="fa fa-caret-left" aria-hidden></i> {TL`[Back]`}
+					</button> {}
+					<button class={`button${this.backupCopiedTimeout ? ' cur' : ''}`} onClick={this.copyBackup}>
+						<i class={`fa fa-${this.backupCopiedTimeout ? 'check' : 'copy'}`} aria-hidden></i> {}
+						{this.backupCopiedTimeout ? TL`Copied!` : TL`[Copy]`}
 					</button> {}
 					{room.exportMode !== true && <button class="button" disabled>
-						<i class="fa fa-save" aria-hidden></i> Save (not allowed for partial exports)
+						<i class="fa fa-save" aria-hidden></i> {TL`(can't save partial exports)`}
 					</button>}
-					{room.exportMode === true && <button onClick={this.saveExport} class="button">
-						<i class="fa fa-save" aria-hidden></i> Save changes
+					{room.exportMode === true && <button
+						onClick={this.saveExport} class={`button${room.exportDirty ? ' notifying' : ''}`}
+					>
+						<i class="fa fa-save" aria-hidden></i> {TL`[Save changes]`}
 					</button>}
+					{} <label class="checkbox inline">
+						<input
+							name="readable" type="checkbox" checked={room.exportReadable}
+							onChange={this.changeExportReadable}
+						/> Readable
+					</label>
 				</p>
-				<PSTextarea
-					name="import" defaultValue={(room.exportCode ??= PS.teams.packAll(filteredTeams.filter(Boolean) as Team[]))}
+				<textarea
+					name="import" key={room.exportKey}
+					class="textbox" style="margin-right: 8px; height: calc(100% - 58px); width: calc(100% - 8px)"
+					defaultValue={(room.exportCode ??= PSTeambuilder.exportTeamBackup(exportedTeams, room.exportReadable))}
+					onInput={this.updateExportDirty}
 				/>
 			</div>;
 		}
@@ -795,7 +1006,8 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 		const clipboard = window.TeamEditorState ? TeamEditorState.clipboard : null;
 		const clipboardTeams = clipboard?.teams;
 		const narrow = window.innerWidth < 650;
-		return <div class="teampane">
+		const renderLimit = this.getTeamRenderLimit(filteredTeams);
+		return <div class="teampane" onScroll={this.handleTeamScroll}>
 			{window.TeamEditorState && TeamEditorState.renderClipboard(this.cancelClipboard)}
 			{filterFolder ? (
 				<h2>
@@ -807,10 +1019,10 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 						</span>
 					)}
 					<button class="button small" style="margin-left:5px" onClick={this.renameFolder}>
-						<i class="fa fa-pencil" aria-hidden></i> Rename
+						<i class="fa fa-pencil" aria-hidden></i> {TL`[Rename]`}
 					</button> {}
 					<button class="button small" style="margin-left:5px" onClick={this.promptDeleteFolder}>
-						<i class="fa fa-times" aria-hidden></i> Remove
+						<i class="fa fa-times" aria-hidden></i> {TL`[Remove]`}
 					</button>
 				</h2>
 			) : filterFolder === '' ? (
@@ -819,7 +1031,7 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 						this.renderMobileFolderSelect()
 					) : (
 						<span class="teambuilder-folder-title">
-							<i class="fa fa-folder-open-o" aria-hidden></i> Teams not in any folders
+							<i class="fa fa-folder-open-o" aria-hidden></i> {TL`Teams not in any folders`}
 						</span>
 					)}
 				</h2>
@@ -838,97 +1050,126 @@ class TeambuilderPanel extends PSRoomPanel<TeambuilderRoom> {
 					{narrow ? (
 						this.renderMobileFolderSelect()
 					) : (
-						<span class="teambuilder-folder-title">All Teams <small>({teams.length})</small></span>
+						<span class="teambuilder-folder-title">{TL`All teams`} <small>({teams.length})</small></span>
 					)}
 				</h2>
 			)}
 			<p>
 				<button data-cmd="/newteam" class="button big">
-					<i class="fa fa-plus-circle" aria-hidden></i> New {teamTerm}
+					<i class="fa fa-plus-circle" aria-hidden></i> {}
+					{newTeamLabel}
 				</button> {}
 				<button data-cmd="/newteam box" class="button">
-					<i class="fa fa-archive" aria-hidden></i> New box
+					<i class="fa fa-archive" aria-hidden></i> {TL`[New box]`}
 				</button>
 				<input
-					type="search" class="textbox" placeholder="Search teams"
-					style="margin-left:5px;" onKeyUp={this.updateSearch}
+					type="search" class="textbox autofocus" placeholder={TL`Search teams`}
+					aria-label={TL`Search teams`} aria-controls="teambuilder-teamlist"
+					aria-activedescendant={focusedTeam ? `teambuilder-team-${focusedTeam.key}` : undefined}
+					style="margin-left:5px;" onInput={this.updateSearch}
+					onKeyDown={this.keyDownSearch} onBlur={this.blurSearch}
 				></input>
 			</p>
-			<ul class="teamlist">
+			<div role="group" id="teambuilder-teamlist"><ul class="teamlist" onFocus={this.focusTeamList}>
 				{!teams.length ? (
-					<li><em>you have no teams lol</em></li>
+					<li><em>{TL`you have no teams lol`}</em></li>
 				) : !filteredTeams.length && room.searchTerms.length ? (
-					<li><em>you have no teams matching <code>{room.searchTerms.join(", ")}</code></em></li>
+					<li><em>{TL`you have no teams matching {TEXT}`.split(/(\{TEXT\})/).map(
+						part => part === '{TEXT}' ? <code>{room.searchTerms.join(", ")}</code> : part
+					)}</em></li>
 				) : !filteredTeams.length ? (
-					<li><em>you have no teams in this folder</em></li>
-				) : filteredTeams.map(team => team ? (
+					<li><em>{TL`you have no teams in this folder`}</em></li>
+				) : filteredTeams.slice(0, renderLimit).map((team, index) => team ? (
 					<li
-						key={team.key} onDragEnter={this.dragEnterTeam} data-teamkey={team.key}
-						class={clipboardTeams?.[team.key] ? 'cur' : ''}
+						key={team.key} data-teamkey={team.key} data-teamindex={index}
+						aria-posinset={isDragging ? undefined : index + 1}
+						aria-setsize={isDragging ? undefined : filteredTeams.length + (clipboardTeams ? 1 : 0)}
+						onDragStart={this.dragStartTeam} onDragEnd={this.dragEndTeam} onDragEnter={this.dragEnterTeam}
+						class={`${team === focusedTeam ? 'keyboard-focus ' : ''}${clipboardTeams?.[team.key] ? 'cur ' : ''}${
+							PS.dragging?.type === 'team' && PS.dragging.team === team ? 'dragging' : ''
+						}`}
 					>
 						{clipboardTeams && <div>
 							<button class="button notifying" data-cmd={`/pasteteamabove ${team.key}`}>
-								<i class="fa fa-clipboard" aria-hidden></i> Paste copy here
+								<i class="fa fa-clipboard" aria-hidden></i> {TL`[Paste copy here]`}
 							</button> {}
 							<button class="button notifying" data-cmd={`/moveteamabove ${team.key}`} disabled={clipboard.readonly}>
-								<i class="fa fa-arrow-right" aria-hidden></i> Move here
+								<i class="fa fa-arrow-right" aria-hidden></i> {TL`[Move here]`}
 							</button>
 						</div>}
-						<TeamBox team={team} onClick={this.clearSearch} /> {}
-						{clipboardTeams && !clipboardTeams[team.key] && <button data-cmd={`/copyteam ${team.key}`} class="option">
-							<i class="fa fa-copy" aria-hidden></i> + Clipboard
-						</button>}
-						{clipboardTeams?.[team.key] && <button data-cmd={`/copyteam ${team.key}`} class="option">
-							<i class="fa fa-times" aria-hidden></i> Deselect
-						</button>}
-						{!clipboardTeams && <button data-cmd={`/copyteam ${team.key}`} class="option" aria-label="Copy/move" title="Copy/move">
-							<i class="fa fa-copy" aria-hidden></i>
-						</button>} {}
-						{!clipboardTeams && !team.uploaded && <button data-cmd={`/deleteteam ${team.key}`} class="option">
-							<i class="fa fa-trash" aria-hidden></i> Delete
-						</button>} {}
-						{team.uploaded?.private ? (
-							<i class="fa fa-cloud gray"></i>
-						) : team.uploaded ? (
-							<i class="fa fa-globe gray"></i>
-						) : team.teamid ? (
-							<i class="fa fa-plug gray"></i>
-						) : (
-							null
-						)}
+						<TeamBox id={`teambuilder-team-${team.key}`} team={team} /> {}
+						<span class="team-controls">
+							{clipboardTeams && !clipboardTeams[team.key] && <button data-cmd={`/copyteam ${team.key}`} class="option">
+								<i class="fa fa-copy" aria-hidden></i> {TL`[+ Clipboard]`}
+							</button>}
+							{clipboardTeams?.[team.key] && <button data-cmd={`/copyteam ${team.key}`} class="option">
+								<i class="fa fa-times" aria-hidden></i> {TL`[Deselect]`}
+							</button>}
+							{!clipboardTeams && <button
+								data-cmd={`/copyteam ${team.key}`} class="option" aria-label={TL`[Copy/Move]`} title={TL`[Copy/Move]`}
+							>
+								<i class="fa fa-copy" aria-hidden></i>
+							</button>} {}
+							{team.uploaded?.private ? (
+								<i class="fa fa-cloud gray" title={TL`Uploaded`}></i>
+							) : team.uploaded ? (
+								<i class="fa fa-globe gray" title={TL`Public`}></i>
+							) : team.teamid ? (
+								<i class="fa fa-plug message-error" title={TL`Disconnected`}></i>
+							) : (
+								null
+							)} {}
+							{!clipboardTeams && !team.uploaded && <button
+								data-cmd={`/deleteteam ${team.key}`} class="option"
+								aria-label={TL`[Delete]`} title={team.teamid ? TL`[Delete]` : ""}
+							>
+								<i class="fa fa-trash" aria-hidden></i> {!team.teamid && TL`[Delete]`}
+							</button>} {}
+						</span>
 					</li>
 				) : isDragging ? (
-					<li key="dragging">
+					<li key="dragging" role="presentation" aria-hidden="true">
 						<div class="team"></div>
 					</li>
 				) : (
-					<li key="undelete">
+					<li
+						key="undelete" data-teamindex={index}
+						aria-posinset={index + 1} aria-setsize={filteredTeams.length + (clipboardTeams ? 1 : 0)}
+					>
 						<button data-cmd="/undeleteteam" class="option">
-							<i class="fa fa-undo" aria-hidden></i> Undo delete
+							<i class="fa fa-undo" aria-hidden></i> {TL`[Undo delete]`}
 						</button>
 					</li>
 				))}
-				{clipboardTeams && <div>
+				{renderLimit < filteredTeams.length && <li
+					key="spacer" class="teamlist-spacer" role="presentation" aria-hidden="true"
+					style={{ height: (filteredTeams.length - renderLimit) * TEAM_ROW_HEIGHT_ESTIMATE, margin: 0, overflowAnchor: 'none' }}
+				/>}
+				{clipboardTeams && <li
+					aria-posinset={isDragging ? undefined : filteredTeams.length + 1}
+					aria-setsize={isDragging ? undefined : filteredTeams.length + 1}
+				>
 					<button class="button notifying" data-cmd="/pasteteamabove -">
-						<i class="fa fa-clipboard" aria-hidden></i> Paste copy here
+						<i class="fa fa-clipboard" aria-hidden></i> {TL`[Paste copy here]`}
 					</button> {}
 					<button class="button notifying" data-cmd="/moveteamabove -" disabled={clipboard.readonly}>
-						<i class="fa fa-arrow-right" aria-hidden></i> Move here
+						<i class="fa fa-arrow-right" aria-hidden></i> {TL`[Move here]`}
 					</button>
-				</div>}
-			</ul>
+				</li>}
+			</ul></div>
 			<p>
 				<button data-cmd="/newteam bottom" class="button">
-					<i class="fa fa-plus-circle" aria-hidden></i> New {teamTerm}
+					<i class="fa fa-plus-circle" aria-hidden></i> {}
+					{newTeamLabel}
 				</button> {}
 				<button data-cmd="/newteam box bottom" class="button">
-					<i class="fa fa-archive" aria-hidden></i> New box
+					<i class="fa fa-archive" aria-hidden></i> {TL`[New box]`}
 				</button>
 			</p>
 			<p>
 				<button data-cmd="/backup" class="button">
-					<i class="fa fa-file-code-o" aria-hidden></i> Backup
-					{room.searchTerms.length ? ' search results' : room.curFolder ? ' folder' : ''}
+					<i class="fa fa-file-code-o" aria-hidden></i> {}
+					{room.searchTerms.length ? TL`[Backup search results]` : room.curFolder ? TL`[Backup folder]` : TL`[Backup]`}
 				</button>
 			</p>
 		</div>;

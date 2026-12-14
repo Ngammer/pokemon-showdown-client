@@ -14,14 +14,11 @@ import { PSModel, PSStreamModel } from './client-core';
 import type { PSRoomPanel, PSRouter } from './panels';
 import { ChatRoom } from './panel-chat';
 import type { MainMenuRoom } from './panel-mainmenu';
-import { Dex, toID, type ID } from './battle-dex';
+import { Dex, TL, toID, type ID } from './battle-dex';
 import { BattleTextParser, type Args } from './battle-text-parser';
 import type { BattleRoom } from './panel-battle';
 import { Teams } from './battle-teams';
 import type preact from '../js/lib/preact';
-
-declare const BattleTextAFD: any;
-declare const BattleTextNotAFD: any;
 
 export const VERTICAL_HEADER_WIDTH = 240;
 export const NARROW_MODE_HEADER_WIDTH = 280;
@@ -48,6 +45,7 @@ export interface PSConfig {
 		mainmenuHTML?: string,
 		roomlistTopHTML?: string,
 		roomlistAfterFirstHTML?: string,
+		htmlDidMount?: () => void,
 	} | null;
 	routes: {
 		root: string,
@@ -58,6 +56,7 @@ export interface PSConfig {
 		teams: string,
 	};
 	customcolors: Record<string, string>;
+	translationCachebuster?: string;
 	whitelist?: string[];
 	testclient?: boolean;
 }
@@ -74,6 +73,7 @@ export type RoomID = Lowercase<string> & { __isRoomID: true };
 export type TimestampOptions = 'minutes' | 'seconds' | undefined;
 /**
  * * `side-by-side`: desktop layout, with battle on left and chat on right, controls below battle
+ *   on phones, a toggle to switch between battle/controls and chat
  * * `top-and-bottom`: vertical phone layout, with battle on top and chat/controls on bottom
  * * `scrolling`: horizontal phone layout, fully scrollable
  */
@@ -90,7 +90,7 @@ const PSPrefsDefaults: { [key: string]: any } = {};
  * Updates will name the key updated, so you don't need to overreact.
  */
 class PSPrefs extends PSStreamModel<string | null> {
-	// PREFS START HERE
+	// #region Prefs
 
 	/**
 	 * The theme to use. "system" matches the theme of the system accessing the client.
@@ -112,6 +112,7 @@ class PSPrefs extends PSStreamModel<string | null> {
 	nopastgens: boolean | null = null;
 
 	/* Chat Preferences */
+	formattextboxes: boolean | null = null;
 	inchatpm: boolean | null = null;
 	noselfhighlight: boolean | null = null;
 	temporarynotifications: boolean | null = null;
@@ -137,6 +138,12 @@ class PSPrefs extends PSStreamModel<string | null> {
 	rightpanelbattles: boolean | null = null;
 	disallowspectators: boolean | null = null;
 	starredformats: { [formatid: string]: true | undefined } | null = null;
+	openformats: { [section: string]: boolean | undefined } | null = null;
+
+	/* Teambuilder preferences */
+	teameditorspacious: boolean | null = null;
+	teameditorzoomoutforms: boolean | null = null;
+	teameditorzoomoutsearch: boolean | null = null;
 
 	/**
 	 * Show "User joined" and "User left" messages. serverid:roomid
@@ -161,30 +168,39 @@ class PSPrefs extends PSStreamModel<string | null> {
 	 */
 	tournaments: 'hide' | 'notify' | 'nonotify' | null = null;
 	/**
-	 * true = one panel, false = two panels, left and right
+	 * false = automatic, true = one panel, horizontal
 	 */
-	onepanel: boolean | 'vertical' = false;
+	onepanel: boolean | 'vertical' | 'vertical-two-panel' = false;
 	timestamps: { chatrooms?: TimestampOptions, pms?: TimestampOptions } = {};
 
 	mute = false;
 	effectvolume = 50;
 	musicvolume = 50;
 	notifvolume = 50;
-	uploadprivacy = false;
+	uploadprivacy = true;
 
 	afd: boolean | 'sprites' = undefined!;
 
 	highlights: Record<string, string[]> | null = null;
 	logtimes: { [serverid: ID]: { [roomid: RoomID]: number } } | null = null;
+	/**
+	 * News entry ID of last read news item. If news items newer than this number
+	 * exist, they will be marked as unread.
+	 *
+	 * `PS.newsid` stores the latest news ID, and `PS.newsid > PS.prefs.newsid`
+	 * means that unread news exists.
+	 */
+	newsid = 0;
 
 	avatar: string | null = null;
 	serversettings: {
 		blockPMs?: boolean | string,
 		blockChallenges?: boolean,
 		language?: string,
+		allowLadderBots?: boolean,
 	} = {};
 
-	// PREFS END HERE
+	// #endregion Prefs
 
 	storageEngine: 'localStorage' | 'iframeLocalStorage' | '' = '';
 	storage: { [k: string]: any } = {};
@@ -285,17 +301,6 @@ class PSPrefs extends PSStreamModel<string | null> {
 
 	setAFD(mode?: typeof this['afd']) {
 		if (mode === undefined) {
-			// init
-			if (typeof BattleTextAFD !== 'undefined') {
-				for (const id in BattleTextNotAFD) {
-					if (!BattleTextAFD[id]) {
-						BattleTextAFD[id] = BattleTextNotAFD[id];
-					} else {
-						BattleTextAFD[id] = { ...BattleTextNotAFD[id], ...BattleTextAFD[id] };
-					}
-				}
-			}
-
 			if (Config.server?.afd) {
 				mode = true;
 			} else if (this.afd !== undefined) {
@@ -307,14 +312,7 @@ class PSPrefs extends PSStreamModel<string | null> {
 		}
 
 		Dex.afdMode = mode;
-
-		if (typeof BattleTextAFD !== 'undefined') {
-			if (mode === true) {
-				(BattleText as any) = BattleTextAFD;
-			} else {
-				(BattleText as any) = BattleTextNotAFD;
-			}
-		}
+		if (mode === true) Dex.loadTextData('en-afd');
 	}
 	setShowDebug(mode = this.showdebug) {
 		const css = mode ? `.debug {display: block;}` : `.debug {display: none;}`;
@@ -380,7 +378,7 @@ export interface Team {
 	uploaded?: {
 		teamid: number,
 		/** Promise = loading. */
-		notLoaded: boolean | Promise<void>,
+		notLoaded: boolean | Promise<boolean>,
 		/** password, if private. null = public, undefined = unknown, not loaded yet */
 		private?: string | null,
 	};
@@ -423,7 +421,7 @@ class PSTeams extends PSStreamModel<'team' | 'format'> {
 		return formatEntry?.teambuilderFormat || formatid;
 	}
 	getKey(name: string) {
-		const baseKey: string = toID(name) || '0';
+		const baseKey: string = toID(name).slice(0, 40) || '0';
 		let key = baseKey;
 		let i = 1;
 		while (key in this.byKey) {
@@ -482,7 +480,8 @@ class PSTeams extends PSStreamModel<'team' | 'format'> {
 		this.list.splice(index, 0, ...teams);
 	}
 	unpackOldBuffer(buffer: string) {
-		PS.alert(`Your team storage format is too old for PS. You'll need to upgrade it at https://${Config.routes.client}/recoverteams.html`);
+		const upgradeUrl = `https://${Config.routes.client}/recoverteams.html`;
+		PS.alert(TL`Your team storage format is too old for PS. You'll need to upgrade it at ${upgradeUrl}`);
 		this.list = [];
 	}
 	packAll(teams: Team[]) {
@@ -530,14 +529,13 @@ class PSTeams extends PSStreamModel<'team' | 'format'> {
 		PSLoginServer.query('getteams').then(data => {
 			if (!data) return;
 			if (data.actionerror) {
-				return PS.alert('Error loading uploaded teams: ' + data.actionerror);
+				return PS.alert(TL`Error loading uploaded teams: ${data.actionerror}`);
 			}
 			const teams: { [key: string]: UploadedTeam } = {};
 			for (const team of data.teams) {
 				teams[team.teamid] = team;
 			}
 
-			const NOT_LOADED_REGEX = /^[^|]*\|\|\|\|\|\|\|\|\|\|\|(?:\][^|]*\|\|\|\|\|\|\|\|\|\|\|)*$/;
 			// find exact teamid matches
 			for (const localTeam of this.list) {
 				if (localTeam.teamid) {
@@ -547,7 +545,7 @@ class PSTeams extends PSStreamModel<'team' | 'format'> {
 					}
 					localTeam.uploaded = {
 						teamid: team.teamid,
-						notLoaded: NOT_LOADED_REGEX.test(localTeam.packedTeam),
+						notLoaded: this.isUnloadedTeam(localTeam.packedTeam),
 						private: team.private,
 					};
 					delete teams[localTeam.teamid];
@@ -570,7 +568,7 @@ class PSTeams extends PSStreamModel<'team' | 'format'> {
 						localTeam.teamid = team.teamid;
 						localTeam.uploaded = {
 							teamid: team.teamid,
-							notLoaded: NOT_LOADED_REGEX.test(localTeam.packedTeam),
+							notLoaded: this.isUnloadedTeam(localTeam.packedTeam),
 							private: team.private,
 						};
 						break;
@@ -598,30 +596,49 @@ class PSTeams extends PSStreamModel<'team' | 'format'> {
 		});
 	}
 	unloadedPackedTeam(uploadedTeam: string) {
-		const mons = uploadedTeam.split(',').map((m: string) => ({ species: m, moves: [] }));
-		return Teams.pack(mons);
+		// skip Teams.pack which can add NoAbility
+		return uploadedTeam.split(',').map(species => `${species}|||||||||||`).join(']');
 	}
-	loadTeam(team: Team | undefined | null, ifNeeded: true): void | Promise<void>;
-	loadTeam(team: Team | undefined | null): Promise<void>;
-	loadTeam(team: Team | undefined | null, ifNeeded?: boolean): void | Promise<void> {
-		if (!team?.uploaded || team.uploadedPackedTeam) return ifNeeded ? undefined : Promise.resolve();
+	isUnloadedTeam(packedTeam: string) {
+		// bug in how Teams.pack worked means we gotta support `NoAbility` forever now...
+		return packedTeam.split(']').every(set => /^[^|]*\|{3}(?:NoAbility)?\|{8}$/.test(set));
+	}
+	/** @returns false on failure */
+	loadTeam(team: Team | undefined | null, ifNeeded: true): void | Promise<boolean>;
+	loadTeam(team: Team | undefined | null): Promise<boolean>;
+	loadTeam(team: Team | undefined | null, ifNeeded?: boolean): void | Promise<boolean> {
+		if (!team?.uploaded) return ifNeeded ? undefined : Promise.resolve(true);
+		if (team.uploadedPackedTeam) {
+			if (team.uploaded.notLoaded === true) {
+				team.packedTeam = team.uploadedPackedTeam;
+				team.iconCache = null;
+				team.uploaded.notLoaded = false;
+				this.save();
+				return Promise.resolve(true);
+			}
+			return ifNeeded ? undefined : Promise.resolve(true);
+		}
 		if (team.uploaded.notLoaded && team.uploaded.notLoaded !== true) return team.uploaded.notLoaded;
 
 		const notLoaded = team.uploaded.notLoaded;
 		return (team.uploaded.notLoaded = PSLoginServer.query('getteam', {
 			teamid: team.uploaded.teamid,
 		}).then(data => {
-			if (!team.uploaded) return;
+			if (!team.uploaded) return false;
 			if (!data?.team) {
-				PS.alert(`Failed to load team: ${data?.actionerror || "Error unknown. Try again later."}`);
-				return;
+				team.uploaded.notLoaded = notLoaded;
+				const actionError = data?.actionerror as string || TL`Error unknown. Try again later.`;
+				PS.alert(TL`Failed to load team: ${actionError}`);
+				return false;
 			}
 			team.uploaded.notLoaded = false;
 			team.uploadedPackedTeam = data.team;
 			if (notLoaded) {
 				team.packedTeam = data.team;
-				PS.teams.save();
+				team.iconCache = null;
+				this.save();
 			}
+			return true;
 		}));
 	}
 	compareTeams(serverTeam: UploadedTeam, localTeam: Team) {
@@ -745,7 +762,7 @@ class PSUser extends PSStreamModel<PSLoginState | null> {
 			this.loggingIn = null;
 			if (data?.curuser?.loggedin) {
 				// success!
-				const username = data.curuser.loggedin.username;
+				const username = data.curuser.username;
 				this.registered = { name: username, userid: toID(username) };
 				this.handleAssertion(name, data.assertion);
 			} else {
@@ -772,7 +789,7 @@ class PSUser extends PSStreamModel<PSLoginState | null> {
 	}
 	handleAssertion(name: string, assertion?: string | null) {
 		if (!assertion) {
-			PS.alert("Error logging in.");
+			PS.alert(TL`Error logging in.`);
 			return;
 		}
 		this.loggingIn = null;
@@ -784,7 +801,7 @@ class PSUser extends PSStreamModel<PSLoginState | null> {
 		if (assertion.startsWith('\r')) assertion = assertion.slice(1);
 		if (assertion.startsWith('\n')) assertion = assertion.slice(1);
 		if (assertion.includes('<')) {
-			PS.alert("Something is interfering with our connection to the login server. Most likely, your internet provider needs you to re-log-in, or your internet provider is blocking Pokémon Showdown.");
+			PS.alert(TL`Something is interfering with our connection to the login server. Most likely, your internet provider needs you to re-log-in, or your internet provider is blocking Pokémon Showdown.`);
 			return;
 		}
 		if (assertion === ';') {
@@ -794,7 +811,7 @@ class PSUser extends PSStreamModel<PSLoginState | null> {
 		} else if (assertion.startsWith(';;')) {
 			this.updateLogin({ error: assertion.slice(2) });
 		} else if (assertion.includes('\n') || !assertion) {
-			PS.alert("Something is interfering with our connection to the login server.");
+			PS.alert(TL`Something is interfering with our connection to the login server.`);
 		} else {
 			PS.send(`/trn ${name},0,${assertion}`);
 			this.update({ success: true });
@@ -807,7 +824,7 @@ class PSUser extends PSStreamModel<PSLoginState | null> {
 		PS.send(`/logout`);
 		PS.connection?.disconnect();
 
-		PS.alert("You have been logged out and disconnected.\n\nIf you wanted to change your name while staying connected, use the 'Change Name' button or the '/nick' command.");
+		PS.alert(TL`You have been logged out and disconnected.\n\nIf you wanted to change your name while staying connected, use the 'Change Name' button or the '/nick' command.`);
 		this.name = "";
 		this.group = '';
 		this.userid = "" as ID;
@@ -1065,23 +1082,15 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 	 * * `'normal'` = can connect normally
 	 * * `'pending-reconnect'` = once connected, now not (flag to retry after reconnect)
 	 * * `'pending-login'` = failed to connect (flag to retry after login)
-	 * * `'expired'` = once connected, now expired
+	 * * `'deleted'` = deleted server-side, but should remain visible client-side
 	 * * `'not-found'` = got `noinit` from the server
 	 */
-	connectMode: null | 'normal' | 'expired' | 'not-found' | 'pending-reconnect' | 'pending-login' = null;
-	onRequestFocus: ((options?: PSRoomFocusOptions) => boolean | void) | null = null;
-	onParentKeyDown: ((e?: Event) => boolean | void) | null = null;
+	connectMode: null | 'normal' | 'deleted' | 'not-found' | 'pending-reconnect' | 'pending-login' = null;
+	/** Receives keyboard events while this room is focused. Return false to prevent default. */
+	onParentKeyDown: ((ev: KeyboardEvent, isNonEmptyTextInput: boolean) => boolean | void) | null = null;
 
 	width = 0;
 	height = 0;
-	/**
-	 * Preact means that the DOM state lags behind the app state. This means
-	 * rooms frequently have `display: none` at the time we want to focus them.
-	 * And popups sometimes initialize hidden, to calculate their position from
-	 * their width/height without flickering. But hidden HTML elements can't be
-	 * focused, so this is a note-to-self to focus the next time they can be.
-	 */
-	focusNextUpdate: boolean | PSRoomFocusOptions = false;
 	parentElem: HTMLElement | null = null;
 	parentRoomid: RoomID | null = null;
 	rightPopup = false;
@@ -1111,6 +1120,9 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 		if (options.backlog) this.backlog = options.backlog;
 		this.noURL = options.noURL || false;
 		this.args = options.args || null;
+	}
+	getTitle() {
+		return PS.roomTypes[this.type]?.getTitle?.(this) ?? this.title;
 	}
 	getParent() {
 		if (this.parentRoomid) return PS.rooms[this.parentRoomid] || null;
@@ -1187,6 +1199,12 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 		}
 		this.isSubtleNotifying = false;
 	}
+	dismissAllNotifications() {
+		for (let i = this.notifications.length - 1; i >= 0; i--) {
+			this.dismissNotificationAt(i);
+		}
+		this.isSubtleNotifying = false;
+	}
 	interruptClose(explicit?: boolean, elem?: HTMLElement | null): string | boolean {
 		return false;
 	}
@@ -1194,49 +1212,58 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 		throw new Error(`This room is not designed to connect to a server room`);
 	}
 	/**
-	 * By default, a reconnected room will receive the init message as a bunch
-	 * of `receiveLine`s as normal. Before that happens, handleReconnect is
+	 * By default, a reconnected room will receive the init message in `receiveBatch`
+	 * which calls `handleLine`s as normal. Before that happens, `handleReconnect` is
 	 * called, and you can return true to stop that behavior. You could also
 	 * prep for a bunch of `receiveLine`s and then not return anything.
 	 */
 	handleReconnect(msg: string): boolean | void {}
-	receiveLine(args: Args): void {
+	receiveBatch(batch: Args[]) {
+		for (const args of batch) {
+			(this as any).receiveLine(args);
+			if (!this.handleLine(args)) this.update(args);
+		}
+		this.update(null);
+	}
+	/** @deprecated ONLY FOR SHOWDEX */
+	private receiveLine(args: Args): void {}
+	/** Return true for handled, false to fall back to another handler. */
+	handleLine(args: Args): boolean {
 		switch (args[0]) {
 		case 'title': {
 			this.title = args[1];
 			PS.update();
-			break;
+			return true;
 		} case 'notify': {
 			const [, title, body, toHighlight] = args;
-			if (toHighlight && !ChatRoom.getHighlight(toHighlight, this.id)) break;
+			if (toHighlight && !ChatRoom.getHighlight(toHighlight, this.id)) return true;
 			this.notify({ title, body });
-			break;
+			return true;
 		} case 'tempnotify': {
 			const [, id, title, body, toHighlight] = args;
-			if (toHighlight && !ChatRoom.getHighlight(toHighlight, this.id)) break;
+			if (toHighlight && !ChatRoom.getHighlight(toHighlight, this.id)) return true;
 			this.notify({ title, body, id });
-			break;
+			return true;
 		} case 'tempnotifyoff': {
 			const [, id] = args;
 			this.dismissNotification(id);
-			break;
-		} default: {
-			this.update(args);
+			return true;
 		}
 		}
+		return false;
 	}
 	/**
 	 * Used only by commands; messages from the server go directly from
-	 * `PS.receive` to `room.receiveLine`
+	 * `PS.receive` to `room.receiveBatch`
 	 */
 	add(line: string, ifChat?: boolean) {
 		if (this.type !== 'chat' && this.type !== 'battle') {
 			if (!ifChat) {
 				PS.mainmenu.handlePM(PS.user.userid, PS.user.userid);
-				PS.rooms['dm-' as RoomID]?.receiveLine(BattleTextParser.parseLine(line));
+				PS.rooms['dm-' as RoomID]?.receiveBatch([BattleTextParser.parseLine(line)]);
 			}
 		} else {
-			this.receiveLine(BattleTextParser.parseLine(line));
+			this.receiveBatch([BattleTextParser.parseLine(line)]);
 		}
 	}
 	errorReply(message: string, element = this.currentElement) {
@@ -1259,6 +1286,19 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 		return parsedCommands;
 	}
 	globalClientCommands = this.parseClientCommands({
+		'language'(target) {
+			if (!target) return true;
+			if (['auto', 'automatic'].includes(toID(target))) {
+				PS.prefs.set('serversettings', { ...PS.prefs.serversettings, language: undefined });
+			} else {
+				const language = Dex.text.findLanguage(target)?.legacyId;
+				// on the off chance the server supports this language
+				if (!language) return true;
+				PS.prefs.set('serversettings', { ...PS.prefs.serversettings, language });
+			}
+			void Dex.loadTextData().then(() => PS.updateTranslatedText());
+			return `/language ${Dex.text.findLanguage(Dex.text.getLanguage())?.legacyId || 'english'}`;
+		},
 		'j,join'(target, cmd, elem) {
 			target = PS.router.extractRoomID(target) || target;
 			const roomid = /[^a-z0-9-]/.test(target) ? toID(target) as any as RoomID : target as RoomID;
@@ -1323,8 +1363,8 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 			// connect to server
 			const uptime = Date.now() - PS.startTime;
 			if (uptime > 24 * 60 * 60 * 1000) {
-				PS.confirm(`It's been over a day since you first connected. Please refresh.`, {
-					okButton: 'Refresh',
+				PS.confirm(TL`It's been over a day since you first connected. Please refresh.`, {
+					okButton: TL`[Refresh]`,
 				}).then(confirmed => {
 					if (confirmed) this.send(`/refresh`);
 				});
@@ -1337,7 +1377,7 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 		},
 		'workoffline'() {
 			if (PS.isOffline) {
-				return this.add(`|error|You are already offline.`);
+				return this.errorReply(`You are already offline.`);
 			}
 			PS.connection?.disconnect();
 		},
@@ -1387,8 +1427,8 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 			}
 		},
 		'avatar'(target) {
-			target = target.toLowerCase();
-			if (/[^a-z0-9-]/.test(target)) target = toID(target);
+			const parts = target.split(',');
+			target = parts[0].toLowerCase().replace(/[^a-z0-9-]+/g, '');
 			const avatar = window.BattleAvatarNumbers?.[target] || target;
 			PS.user.avatar = avatar;
 			PS.prefs.set('avatar', avatar || null);
@@ -1397,16 +1437,21 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 			} else {
 				this.sendDirect(`/avatar ${avatar}`);
 			}
+			if (PS.user.userid) PS.send(`/cmd userdetails ${PS.user.userid}`);
 		},
-		'open,user'(target) {
-			let roomid = `user-${toID(target)}` as RoomID;
+		'open,user'(target, cmd, elem) {
+			const roomid = (toID(target) ? `user-${toID(target)}` : `users`) as RoomID;
 			PS.join(roomid, {
-				args: { username: target },
+				args: { username: target }, parentElem: elem,
 			});
 		},
 		'ignore'(target) {
+			target ||= (this as any as ChatRoom).pmTarget || '';
 			const ignore = PS.prefs.ignore || {};
-			if (!target) return true;
+			if (!target) {
+				this.handleSend('/help ignore');
+				return;
+			}
 			if (toID(target) === PS.user.userid) {
 				this.add(`||You are not able to ignore yourself.`);
 			} else if (ignore[toID(target)]) {
@@ -1419,8 +1464,12 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 			}
 		},
 		'unignore'(target) {
+			target ||= (this as any as ChatRoom).pmTarget || '';
 			const ignore = PS.prefs.ignore || {};
-			if (!target) return false;
+			if (!target) {
+				this.handleSend('/help unignore');
+				return;
+			}
 			if (!ignore[toID(target)]) {
 				this.add(`||User '${target}' isn't on your ignore list.`);
 			} else {
@@ -1544,19 +1593,11 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 				this.add('||AFD is currently set to ' + curMode);
 				this.send('/help afd');
 			}
-			for (let roomid in PS.rooms) {
-				let battle = PS.rooms[roomid] && (PS.rooms[roomid] as BattleRoom).battle;
-				if (!battle) continue;
-				battle.resetToCurrentTurn();
-			}
+			void Dex.loadTextData().then(() => PS.updateTranslatedText());
 		},
-		'clearpms'() {
-			let rooms = PS.miniRoomList.filter(roomid => roomid.startsWith('dm-'));
-			if (!rooms.length) return this.add('||You do not have any PM windows open.');
-			for (const roomid of rooms) {
-				PS.leave(roomid);
-			}
-			this.add("||All PM windows cleared and closed.");
+		'cleardms,clearpms'() {
+			if (!PS.clearDMs()) return this.add('||You do not have any DM windows open.');
+			this.add("||All DM windows cleared and closed.");
 		},
 		'unpackhidden'() {
 			if (PS.prefs.nounlink) {
@@ -1593,11 +1634,15 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 							try {
 								new RegExp(targets[i]);
 							} catch (e: any) {
-								return this.add(`|error|${(e.message.substr(0, 28) === 'Invalid regular expression: ' ? e.message : 'Invalid regular expression: /' + targets[i] + '/: ' + e.message)}`);
+								return this.errorReply(
+									e.message.startsWith('Invalid regular expression: ') ?
+										e.message :
+										'Invalid regular expression: /' + targets[i] + '/: ' + e.message
+								);
 							}
 						}
 						if (highlightList.includes(targets[i])) {
-							return this.add(`|error|${targets[i]} is already on your highlights list.`);
+							return this.errorReply(`${targets[i]} is already on your highlights list.`);
 						}
 					}
 					highlights[key] = highlightList.concat(targets);
@@ -1801,11 +1846,11 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 		this.sendDirect(msg);
 	}
 	sendDirect(msg: string) {
-		if (this.connectMode === 'expired') {
-			return this.add(`This room has expired (you can't chat in it anymore)`);
+		if (this.connectMode === 'deleted') {
+			return this.errorReply(`This room has been deleted (you can't chat in it anymore)`);
 		}
 		if (this.connectMode === 'not-found') {
-			return this.add(`This room doesn't exist`);
+			return this.errorReply(`This room doesn't exist`);
 		}
 		PS.send(msg, this.id);
 	}
@@ -1814,6 +1859,7 @@ export class PSRoom extends PSStreamModel<Args | null> implements RoomOptions {
 			this.sendDirect(`/noreply /leave ${this.id}`);
 			this.connected = false;
 		}
+		this.dismissAllNotifications();
 	}
 }
 
@@ -1823,8 +1869,10 @@ class PlaceholderRoom extends PSRoom {
 		super(options);
 		this.isPlaceholder = true;
 	}
-	override receiveLine(args: Args) {
+	override handleLine(args: Args): boolean {
+		if (super.handleLine(args)) return true;
 		(this.backlog ||= []).push(args);
+		return true;
 	}
 }
 
@@ -1842,6 +1890,7 @@ type PSRoomPanelSubclass<T extends PSRoom = PSRoom> = (new () => PSRoomPanel<T>)
 	noURL?: boolean,
 	icon?: preact.ComponentChildren,
 	title?: string,
+	getTitle?: (room: T) => string,
 	handleDrop?: (ev: DragEvent) => boolean | void,
 };
 
@@ -1853,6 +1902,7 @@ type PSRoomPanelSubclass<T extends PSRoom = PSRoom> = (new () => PSRoomPanel<T>)
  */
 export const PS = new class extends PSModel {
 	down: string | boolean = false;
+	ignoreNotified = false;
 
 	prefs = new PSPrefs();
 	teams = new PSTeams();
@@ -1873,6 +1923,7 @@ export const PS = new class extends PSModel {
 	router: PSRouter = null!;
 
 	rooms: { [roomid: string]: PSRoom | undefined } = {};
+	detachedRooms: { [roomid: string]: PSRoom | undefined } = {};
 	roomTypes: {
 		[type: string]: PSRoomPanelSubclass | undefined,
 	} = {};
@@ -1938,11 +1989,19 @@ export const PS = new class extends PSModel {
 	miniRoomList: RoomID[] = [];
 	/** Currently active popups, in stack order (bottom to top) */
 	popups: RoomID[] = [];
+	/**
+	 * Preact means that the DOM state lags behind the app state. This means
+	 * rooms frequently have `display: none` at the time we want to focus them.
+	 * And popups sometimes initialize hidden, to calculate their position from
+	 * their width/height without flickering. But hidden HTML elements can't be
+	 * focused, so this is a note-to-self to focus the next time they can be.
+	 */
+	pendingFocus: { room: PSRoom, options: PSRoomFocusOptions } | null = null;
 
 	/**
 	 * The currently focused room. Should always be the topmost popup
 	 * if it exists. If no popups are open, it should be
-	 * `PS.panel`.
+	 * `PS.baseRoom`.
 	 *
 	 * Determines which room receives keyboard shortcuts.
 	 *
@@ -1950,21 +2009,30 @@ export const PS = new class extends PSModel {
 	 */
 	room: PSRoom = null!;
 	/**
-	 * The currently active panel. Should always be either `PS.leftPanel`
-	 * or `PS.leftPanel`. If no popups are open, should be `PS.room`.
+	 * The currently in-focus non-popup room. If no popups are open, this
+	 * will be `PS.room`. Otherwise, this is the room that will be
+	 * re-focused once the popups are closed.
 	 *
-	 * In one-panel mode, determines whether the left or right panel is
-	 * visible. Otherwise, it just tracks which panel will be in focus
-	 * after all popups are closed.
+	 * This will either be a mini-window or the currently visible panel.
 	 */
-	panel: PSRoom = null!;
+	baseRoom: PSRoom = null!;
+	/**
+	 * The currently visible panel, in one-panel mode, and the currently focused
+	 * panel, regardless (guaranteed to be either `PS.leftPanel` or `PS.rightPanel`).
+	 *
+	 * If `baseRoom` is a mini-window, this will be mainmenu, otherwise this will
+	 * be `baseRoom`.
+	 */
+	getPanel(): PSRoom {
+		return this.baseRoom?.location === 'mini-window' ? this.mainmenu : this.baseRoom;
+	}
 	/**
 	 * Currently active left room.
 	 *
 	 * In two-panel mode, this will be the visible left panel.
 	 *
 	 * In one-panel mode, this is the visible room only if it is
-	 * `PS.panel`. Still tracked when not visible, so we know which
+	 * `PS.getPanel()`. Still tracked when not visible, so we know which
 	 * panels to display if PS is resized to two-panel mode.
 	 */
 	leftPanel: PSRoom = null!;
@@ -1974,17 +2042,17 @@ export const PS = new class extends PSModel {
 	 * In two-panel mode, this will be the visible right panel.
 	 *
 	 * In one-panel mode, this is the visible room only if it is
-	 * `PS.panel`. Still tracked when not visible, so we know which
+	 * `PS.getPanel()`. Still tracked when not visible, so we know which
 	 * panels to display if PS is resized to two-panel mode.
 	 */
 	rightPanel: PSRoom | null = null;
+	verticalTabs = false;
 	/**
 	 * * 0 = only one panel visible
-	 * * null = vertical nav layout
 	 * n.b. Resizes only trigger a re-render if the panel layout or a
 	 * width/height-dependent layout breakpoint changes.
 	 */
-	leftPanelWidth: number | null = 0;
+	leftPanelWidth = 0;
 	mainmenu: MainMenuRoom = null!;
 	layoutViewportWidth = 0;
 
@@ -1997,6 +2065,10 @@ export const PS = new class extends PSModel {
 			return true;
 		}
 		if (room.type === 'battle') {
+			if ((oldWidth < 500) !==
+				(newWidth < 500)) {
+				return true;
+			}
 			const oldLayoutState = this.chooseBattleLayout(oldWidth, oldHeight, this.prefs.battlelayout);
 			const newLayoutState = this.chooseBattleLayout(newWidth, newHeight, this.prefs.battlelayout);
 			if (oldLayoutState.layout !== newLayoutState.layout ||
@@ -2015,10 +2087,10 @@ export const PS = new class extends PSModel {
 			height < uncappedBattleHeight + 150 ? 'scrolling' : 'top-and-bottom';
 
 		const preferredLayout = preference?.replace(/-overlay$/, '') as BattlePanelLayout;
-		if (preferredLayout && (width >= 500 || preferredLayout !== 'side-by-side')) {
+		if (preferredLayout) {
 			layout = preferredLayout;
 		}
-		if (layout === 'side-by-side') {
+		if (layout === 'side-by-side' && width >= 500) {
 			scale = Math.min(scale, Math.max(0, width - 180) / 640);
 		} else if (layout === 'top-and-bottom') {
 			scale = Math.min(scale, Math.max(0, height - 180) / 360);
@@ -2053,6 +2125,7 @@ export const PS = new class extends PSModel {
 	arrowKeysUsed = false;
 
 	newsHTML = document.querySelector('#room-news .readable-bg')?.innerHTML || '';
+	/** @see PS.prefs.newsid */
 	newsId = document.getElementById('room-news')?.getAttribute('data-newsid') || null;
 
 	libsLoaded = makeLoadTracker();
@@ -2141,17 +2214,21 @@ export const PS = new class extends PSModel {
 				maxWidth: 640,
 			};
 		case 'team':
+		case 'teambuilder':
 			return {
 				minWidth: 660,
 				width: 660,
 				maxWidth: 660,
 			};
-		case 'battle':
+		case 'battle': {
+			const sideBySide = !this.prefs.battlelayout ||
+				this.prefs.battlelayout === 'side-by-side' || this.prefs.battlelayout === 'side-by-side-overlay';
 			return {
 				minWidth: 320,
-				width: 956,
-				maxWidth: 1180,
+				width: sideBySide ? 956 : 640,
+				maxWidth: sideBySide ? 1180 : 640,
 			};
+		}
 		}
 		return {
 			minWidth: 640,
@@ -2161,39 +2238,46 @@ export const PS = new class extends PSModel {
 	}
 	/** @returns changed */
 	updateLayout(): boolean {
-		const leftPanelWidth = this.calculateLeftPanelWidth();
+		const panel = this.getPanel();
 		// `window.inner*` subtracts on-screen keyboards, but `document.body.offset*` doesn't
 		// we don't want the layout to jump around wildly when we open an OSK, so...
 		// `document.body.offset*` is the scrollable area, though, we want
 		// `document.documentElement.client*` for the viewport dimensions before OSK
 		const viewportWidth = document.documentElement.clientWidth;
 		const viewportHeight = document.documentElement.clientHeight;
-		const roomHeight = viewportHeight - 56;
-		let needsUpdate = this.leftPanelWidth !== leftPanelWidth;
-		if (leftPanelWidth === null) {
-			const headerWidthOffset = viewportWidth <= 700 ? 0 : VERTICAL_HEADER_WIDTH;
-			const roomWidth = viewportWidth + 1 - headerWidthOffset;
-			needsUpdate ||= this.roomLayoutBreakpointPassed(this.panel, roomWidth, viewportHeight - 30);
-			this.panel.width = roomWidth;
-			this.panel.height = viewportHeight - 30;
-		} else if (leftPanelWidth) {
-			const rightPanelWidth = viewportWidth + 1 - leftPanelWidth;
-			needsUpdate ||= this.roomLayoutBreakpointPassed(this.leftPanel, leftPanelWidth, roomHeight);
+		const layout = this.prefs.onepanel;
+		const verticalTabs = layout === 'vertical' || layout === 'vertical-two-panel' ||
+			(!layout && (viewportWidth < 700 || viewportHeight < 430));
+		const availableWidth = viewportWidth - (verticalTabs && viewportWidth > 700 ? VERTICAL_HEADER_WIDTH : 0);
+		const roomHeight = viewportHeight - (verticalTabs ? 30 : 56);
+		const allowTwoPanels = layout === 'vertical-two-panel' || (!layout && !verticalTabs);
+		const leftPanelWidth = allowTwoPanels ? this.calculateLeftPanelWidth(availableWidth) : 0;
+		let needsUpdate = this.verticalTabs !== verticalTabs || this.leftPanelWidth !== leftPanelWidth;
+		this.verticalTabs = verticalTabs;
+		this.leftPanelWidth = leftPanelWidth;
+		// Match offsetWidth: the first room's 1px left border extends into the margin.
+		if (leftPanelWidth) {
+			const leftRoomWidth = leftPanelWidth + 1;
+			const rightPanelWidth = availableWidth - leftPanelWidth;
+			needsUpdate ||= this.roomLayoutBreakpointPassed(this.leftPanel, leftRoomWidth, roomHeight);
 			needsUpdate ||= this.roomLayoutBreakpointPassed(this.rightPanel!, rightPanelWidth, roomHeight);
-			this.leftPanel.width = leftPanelWidth;
+			this.leftPanel.width = leftRoomWidth;
 			this.leftPanel.height = roomHeight;
 			this.rightPanel!.width = rightPanelWidth;
 			this.rightPanel!.height = roomHeight;
 		} else {
-			needsUpdate ||= this.roomLayoutBreakpointPassed(this.panel, viewportWidth, roomHeight);
-			this.panel.width = viewportWidth;
-			this.panel.height = roomHeight;
+			const roomWidth = availableWidth + 1;
+			needsUpdate ||= this.roomLayoutBreakpointPassed(panel, roomWidth, roomHeight);
+			panel.width = roomWidth;
+			panel.height = roomHeight;
 		}
 
-		if (this.leftPanelWidth !== leftPanelWidth) {
-			this.leftPanelWidth = leftPanelWidth;
-		}
 		this.layoutViewportWidth = viewportWidth;
+		(panel as ChatRoom).log?.updateScroll();
+		if (this.leftPanelWidth) {
+			(this.leftPanel as ChatRoom).log?.updateScroll();
+			(this.rightPanel as ChatRoom).log?.updateScroll();
+		}
 		return needsUpdate;
 	}
 	getRoom(elem: HTMLElement | EventTarget | null | undefined, skipClickable?: boolean): PSRoom | null {
@@ -2220,7 +2304,8 @@ export const PS = new class extends PSModel {
 		}
 		return null;
 	}
-	dragOnto(fromRoom: PSRoom, toLocation: 'left' | 'right' | 'mini-window', toIndex: number) {
+	dragOnto(fromRoom: PSRoom | undefined, toLocation: 'left' | 'right' | 'mini-window', toIndex: number) {
+		if (!fromRoom) return;
 		// one day you will be able to rearrange mainmenu and rooms, but not today
 		if (fromRoom.id === '' || fromRoom.id === 'rooms') return;
 
@@ -2232,6 +2317,13 @@ export const PS = new class extends PSModel {
 	override update() {
 		this.updateLayout();
 		super.update();
+	}
+	updateTranslatedText() {
+		for (const room of Object.values(this.rooms)) {
+			const battle = (room as BattleRoom | undefined)?.battle;
+			if (battle) battle.resetToCurrentTurn();
+		}
+		this.update();
 	}
 	receive(msg: string) {
 		msg = msg.endsWith('\n') ? msg.slice(0, -1) : msg;
@@ -2245,6 +2337,7 @@ export const PS = new class extends PSModel {
 		let room = PS.rooms[roomid];
 		console.log('\u2705 ' + (roomid ? '[' + roomid + '] ' : '') + '%c' + msg, "color: #007700");
 		let isInit = false;
+		const batch: Args[] = [];
 		for (const line of msg.split('\n')) {
 			const args = BattleTextParser.parseLine(line);
 			switch (args[0]) {
@@ -2269,6 +2362,7 @@ export const PS = new class extends PSModel {
 					room.type = type;
 					room.connected = 'init';
 					this.updateRoomTypes();
+					room = this.rooms[roomid2];
 				}
 				if (room) {
 					if (room.connectMode === 'pending-reconnect') {
@@ -2287,13 +2381,14 @@ export const PS = new class extends PSModel {
 				room = PS.rooms[roomid2];
 				if (room) {
 					room.connected = false;
-					if (room.connectMode !== 'expired') this.removeRoom(room);
+					if (room.connectMode !== 'deleted') this.removeRoom(room);
 					this.updateAutojoin();
 					this.update();
 				}
 				continue;
 			} case 'noinit': {
 				room = PS.rooms[roomid2];
+				const roomPreviouslyConnected = room?.connected === true || room?.connectMode === 'pending-reconnect';
 				if (!room && roomid2.startsWith('battle-') && args[1] === 'nonexistent') {
 					// possible replay; init a battle room for it
 					room = this.addRoom({
@@ -2308,14 +2403,14 @@ export const PS = new class extends PSModel {
 					if (args[1] === 'namerequired') {
 						room.connectMode = 'pending-login';
 						if (!PS.user.initializing) {
-							room.receiveLine(['error', args[2]]);
+							batch.push(['error', args[2]]);
 						}
 					} else if (args[1] === 'nonexistent' || args[1] === 'joinfailed') {
 						// sometimes we assume a room is a chatroom when it's not
 						// when that happens, just ignore this error
 						if (room.type === 'chat' || room.type === 'battle') {
-							room.connectMode = 'not-found';
-							room.receiveLine(args);
+							room.connectMode = roomPreviouslyConnected ? 'deleted' : 'not-found';
+							batch.push(args);
 						}
 					} else if (args[1] === 'rename') {
 						room.connected = true;
@@ -2343,26 +2438,29 @@ export const PS = new class extends PSModel {
 			}
 
 			}
-			room?.receiveLine(args);
+			batch.push(args);
 		}
-		if (room && isInit) room.connected = true;
-		room?.update(isInit ? [`initdone`] : null);
+		if (room && isInit) {
+			room.connected = true;
+			batch.push(['initdone']);
+		}
+		room?.receiveBatch(batch);
 	}
 	send(msg: string, roomid?: RoomID) {
 		const bracketRoomid = roomid ? `[${roomid}] ` : '';
 		console.log(`\u25b6\ufe0f ${bracketRoomid}%c${msg}`, "color: #776677");
 		if (!this.connection) {
-			PS.alert(`You are not connected and cannot send ${msg}.`);
+			PS.alert(TL`You are not connected and cannot send ${msg}.`);
 			return;
 		}
 		this.connection.send(`${roomid || ''}|${msg}`);
 	}
 	isVisible(room: PSRoom): boolean {
 		if (PS.isPanel(room)) {
-			return !this.leftPanelWidth ? room === this.panel : room === this.leftPanel || room === this.rightPanel;
+			return !this.leftPanelWidth ? room === this.getPanel() : room === this.leftPanel || room === this.rightPanel;
 		}
 		if (room.location === 'mini-window') {
-			return !this.leftPanelWidth ? this.mainmenu === this.panel : this.mainmenu === this.leftPanel;
+			return !this.leftPanelWidth ? this.mainmenu === this.getPanel() : this.mainmenu === this.leftPanel;
 		}
 		// some kind of popup
 		return true;
@@ -2370,7 +2468,7 @@ export const PS = new class extends PSModel {
 	isVisiblePanel(room: PSRoom) {
 		if (!this.leftPanelWidth) {
 			// one panel visible
-			return room === this.panel || room === this.room;
+			return room === this.getPanel() || room === this.room;
 		} else {
 			// both panels visible
 			return room === this.rightPanel || room === this.leftPanel || room === this.room;
@@ -2379,22 +2477,18 @@ export const PS = new class extends PSModel {
 	/**
 	 * @see {@link leftPanelWidth} for return value meaning
 	 */
-	calculateLeftPanelWidth() {
-		if (this.prefs.onepanel === 'vertical') return null;
-		if (!this.prefs.onepanel && document.documentElement.clientWidth < 700) return null;
-		if (!this.prefs.onepanel && document.documentElement.clientHeight < 430) return null;
+	calculateLeftPanelWidth(available: number, rightPanel = this.rightPanel) {
 		// If we don't have both a left room and a right room, obviously
 		// just show one room
-		if (!this.leftPanel || !this.rightPanel || this.prefs.onepanel) {
+		if (!this.leftPanel || !rightPanel) {
 			return 0;
 		}
 
 		// The rest of this code can assume we have both a left room and a
 		// right room, and also want to show both if they fit
 
-		const available = document.documentElement.clientWidth;
 		const left = this.getWidthFor(this.leftPanel);
-		const right = this.getWidthFor(this.rightPanel);
+		const right = this.getWidthFor(rightPanel);
 
 		let excess = available - (left.width + right.width);
 		if (excess >= 0) {
@@ -2500,53 +2594,54 @@ export const PS = new class extends PSModel {
 			this.rooms[roomid] = newRoom;
 			if (this.leftPanel === room) this.leftPanel = newRoom;
 			if (this.rightPanel === room) this.rightPanel = newRoom;
-			if (this.panel === room) this.panel = newRoom;
+			if (this.baseRoom === room) this.baseRoom = newRoom;
 			if (roomid === '') this.mainmenu = newRoom as MainMenuRoom;
+			if (this.pendingFocus?.room === room) this.pendingFocus.room = newRoom;
 			if (this.room === room) {
 				this.room = newRoom;
-				newRoom.focusNextUpdate = { preventScroll: true };
+				this.queueFocus(newRoom, { preventScroll: true });
 			}
 
+			newRoom.backlog = null;
+			newRoom.receiveBatch(room.backlog || []);
 			updated = true;
 		}
 		if (updated) this.update();
 	}
-	setFocus(room: PSRoom, options?: PSRoomFocusOptions) {
-		room.onRequestFocus?.(options);
+	queueFocus(room: PSRoom, options: PSRoomFocusOptions = {}) {
+		this.pendingFocus = { room, options };
 	}
 	focusRoom(roomid: RoomID) {
 		const room = this.rooms[roomid];
 		if (!room) return false;
+		if (room.location === 'mini-window') room.minimized = false;
 		if (this.room === room) {
-			const focusOptions = room.focusNextUpdate === true ? undefined : room.focusNextUpdate || undefined;
-			room.focusNextUpdate = false;
-			this.setFocus(room, focusOptions);
+			this.queueFocus(room);
+			this.update();
 			return true;
 		}
 		this.closePopupsAbove(room, true);
-		if (!this.isVisiblePanel(room)) {
-			room.focusNextUpdate = true;
-		}
 		if (PS.isPanel(room)) {
 			if (room.location === 'right') {
 				this.rightPanel = room;
 			} else {
 				this.leftPanel = room;
 			}
-			this.panel = this.room = room;
+			this.baseRoom = this.room = room;
 		} else { // popup or mini-window
 			if (room.location === 'mini-window') {
-				this.leftPanel = this.panel = PS.mainmenu;
+				this.leftPanel = PS.mainmenu;
+				this.baseRoom = room;
 			}
 			this.room = room;
 		}
 		this.room.autoDismissNotifications();
+		this.queueFocus(room);
 		this.update();
-		this.setFocus(room);
 		return true;
 	}
 	horizontalNav(room = this.room) {
-		if (this.leftPanelWidth === null) {
+		if (this.verticalTabs) {
 			return { rooms: [], index: -1 };
 		}
 		const rooms = this.leftRoomList.concat(this.rightRoomList);
@@ -2559,7 +2654,7 @@ export const PS = new class extends PSModel {
 		return { rooms, index };
 	}
 	verticalNav(room = this.room) {
-		if (this.leftPanelWidth === null) {
+		if (this.verticalTabs) {
 			return this.fullNav(room);
 		}
 		if (room.location !== 'mini-window') {
@@ -2636,8 +2731,8 @@ export const PS = new class extends PSModel {
 		okButton?: string, cancelButton?: string,
 		otherButtons?: preact.ComponentChildren, parentElem?: HTMLElement,
 	} = {}) {
-		opts.cancelButton ??= 'Cancel';
-		return new Promise(resolve => {
+		opts.cancelButton ??= TL`[Cancel]`;
+		return new Promise<boolean>(resolve => {
 			this.join(`popup-${this.popups.length}` as RoomID, {
 				args: { message, okValue: true, cancelValue: false, callback: resolve, ...opts, parentElem: null },
 				parentElem: opts.parentElem,
@@ -2646,18 +2741,33 @@ export const PS = new class extends PSModel {
 	}
 	prompt(message: string, opts: {
 		defaultValue?: string, okButton?: string, cancelButton?: string, type?: 'text' | 'password' | 'number' | 'numeric',
-		otherButtons?: preact.ComponentChildren, parentElem?: HTMLElement | null,
+		label?: string, otherButtons?: preact.ComponentChildren, parentElem?: HTMLElement | null,
 	} = {}): Promise<string | null> {
-		opts.cancelButton ??= 'Cancel';
+		opts.cancelButton ??= TL`[Cancel]`;
 		return new Promise(resolve => {
 			this.join(`popup-${this.popups.length}` as RoomID, {
 				args: {
 					message, value: opts.defaultValue || '',
-					okValue: true, cancelValue: false, callback: resolve, ...opts, parentElem: null,
+					okValue: true, cancelValue: null, callback: resolve, ...opts, parentElem: null,
 				},
 				parentElem: opts.parentElem,
 			});
 		});
+	}
+	isIgnored(name: string, room?: ChatRoom) {
+		if (!this.prefs.ignore?.[toID(name)]) return false;
+		// can't ignore staff
+		if (!' +^\u2605\u2606'.includes(name.charAt(0))) return false;
+		if (!room || room.pmTarget) return true;
+		// can't ignore users in rooms you're staff in
+		const roomGroup = this.server.getGroup(room.users[this.user.userid]);
+		return roomGroup.order > this.server.getGroup('%').order;
+	}
+	showIgnoreNotice(name: string, room: PSRoom = this.getPanel()) {
+		if (this.ignoreNotified) return;
+		this.ignoreNotified = true;
+		// goes into chat room if it's a chat room message, or console if it's a DM
+		room.add(`||A message from ${name} was ignored. (to unignore use /unignore)`);
 	}
 	getPMRoom(userid: ID): ChatRoom {
 		const myUserid = PS.user.userid;
@@ -2731,22 +2841,41 @@ export const PS = new class extends PSModel {
 			}
 			this.closePopupsAbove(parentPopup, true);
 		}
+		const detachedRoom = this.detachedRooms[options.id];
+		if (detachedRoom) {
+			delete this.detachedRooms[options.id];
+			this.rooms[detachedRoom.id] = detachedRoom;
+			detachedRoom.args = { ...detachedRoom.args, ...options.args };
+			if (detachedRoom.id.startsWith('dm-')) {
+				const detachedDM = detachedRoom as ChatRoom;
+				if (options.args?.pmTarget) detachedDM.updateTarget(options.args.pmTarget as string);
+				if (options.args?.challengeMenuOpen) detachedDM.openChallenge();
+			}
+			if (options.autofocus) detachedRoom.minimized = false;
+
+			const location = options.location || this.getRouteLocation(detachedRoom.id);
+			detachedRoom.location = null!;
+			this.moveRoom(detachedRoom, location, !options.autofocus);
+			if (options.backlog) detachedRoom.receiveBatch(options.backlog);
+			return detachedRoom;
+		}
 		const room = this.createRoom(options);
 		this.rooms[room.id] = room;
+		if (options.autofocus && this.isPopup(room) && parentRoom && !this.isPopup(parentRoom)) {
+			this.baseRoom = parentRoom;
+		}
 		const location = room.location;
 		room.location = null!;
 		this.moveRoom(room, location, !options.autofocus);
 		if (options.backlog) {
-			for (const args of options.backlog) {
-				room.receiveLine(args);
-			}
+			room.backlog = null;
+			room.receiveBatch(options.backlog);
 		}
-		if (options.autofocus) room.focusNextUpdate = true;
 		return room;
 	}
 	hideRightRoom() {
 		if (PS.rightPanel) {
-			if (PS.panel === PS.rightPanel) PS.panel = PS.leftPanel;
+			if (PS.baseRoom === PS.rightPanel) PS.baseRoom = PS.leftPanel;
 			if (PS.room === PS.rightPanel) PS.room = PS.leftPanel;
 			PS.rightPanel = null;
 			PS.update();
@@ -2788,10 +2917,10 @@ export const PS = new class extends PSModel {
 			if (background === true) {
 				if (room === this.leftPanel) {
 					this.leftPanel = this.mainmenu;
-					this.panel = this.mainmenu;
+					this.baseRoom = this.mainmenu;
 				} else if (room === this.rightPanel) {
 					this.rightPanel = this.rooms['rooms'] || null;
-					this.panel = this.rightPanel || this.leftPanel;
+					this.baseRoom = this.rightPanel || this.leftPanel;
 				}
 			} else if (background === false) {
 				this.focusRoom(room.id);
@@ -2810,20 +2939,21 @@ export const PS = new class extends PSModel {
 			if (miniRoomIndex >= 0) {
 				this.miniRoomList.splice(miniRoomIndex, 1);
 			}
-			if (this.room === room) this.room = this.panel;
+			if (this.baseRoom === room) this.baseRoom = this.mainmenu;
+			if (this.room === room) this.room = this.baseRoom;
 		} else if (room.location === 'popup' || room.location === 'modal-popup') {
 			const popupIndex = this.popups.indexOf(room.id);
 			if (popupIndex >= 0) {
 				this.popups.splice(popupIndex, 1);
 			}
-			if (this.room === room) this.room = this.panel;
+			if (this.room === room) this.room = this.baseRoom;
 		} else if (room.location === 'left') {
 			const leftRoomIndex = this.leftRoomList.indexOf(room.id);
 			if (leftRoomIndex >= 0) {
 				this.leftRoomList.splice(leftRoomIndex, 1);
 			}
 			if (this.room === room) this.room = this.mainmenu;
-			if (this.panel === room) this.panel = this.mainmenu;
+			if (this.baseRoom === room) this.baseRoom = this.mainmenu;
 			if (this.leftPanel === room) this.leftPanel = this.mainmenu;
 		} else if (room.location === 'right') {
 			const rightRoomIndex = this.rightRoomList.indexOf(room.id);
@@ -2831,7 +2961,7 @@ export const PS = new class extends PSModel {
 				this.rightRoomList.splice(rightRoomIndex, 1);
 			}
 			if (this.room === room) this.room = this.rooms['rooms'] || this.leftPanel;
-			if (this.panel === room) this.panel = this.rooms['rooms'] || this.leftPanel;
+			if (this.baseRoom === room) this.baseRoom = this.rooms['rooms'] || this.leftPanel;
 			if (this.rightPanel === room) this.rightPanel = this.rooms['rooms'] || null;
 		}
 
@@ -2856,16 +2986,19 @@ export const PS = new class extends PSModel {
 			throw new Error(`Invalid room location: ${location satisfies never as string}`);
 		}
 		if (!background) {
-			if (location === 'left') this.leftPanel = this.panel = room;
-			if (location === 'right') this.rightPanel = this.panel = room;
-			if (location === 'mini-window') this.leftPanel = this.panel = this.mainmenu;
+			if (location === 'left') this.leftPanel = this.baseRoom = room;
+			if (location === 'right') this.rightPanel = this.baseRoom = room;
+			if (location === 'mini-window') {
+				this.leftPanel = this.mainmenu;
+				this.baseRoom = room;
+			}
 			this.room = room;
-			room.focusNextUpdate = true;
+			this.queueFocus(room);
 		}
 	}
-	removeRoom(room: PSRoom) {
+	detachRoom(room: PSRoom) {
 		const wasFocused = this.room === room;
-		room.destroy();
+		if (this.pendingFocus?.room === room) this.pendingFocus = null;
 		delete PS.rooms[room.id];
 
 		const leftRoomIndex = PS.leftRoomList.indexOf(room.id);
@@ -2874,7 +3007,7 @@ export const PS = new class extends PSModel {
 		}
 		if (PS.leftPanel === room) {
 			PS.leftPanel = this.mainmenu;
-			if (PS.panel === room) PS.panel = this.mainmenu;
+			if (PS.baseRoom === room) PS.baseRoom = this.mainmenu;
 			if (PS.room === room) PS.room = this.mainmenu;
 		}
 
@@ -2885,8 +3018,8 @@ export const PS = new class extends PSModel {
 		if (PS.rightPanel === room) {
 			let newRightRoomid = PS.rightRoomList[rightRoomIndex] || PS.rightRoomList[rightRoomIndex - 1];
 			PS.rightPanel = newRightRoomid ? PS.rooms[newRightRoomid]! : null;
-			if (PS.panel === room) PS.panel = PS.rightPanel || PS.leftPanel;
-			if (PS.room === room) PS.room = PS.panel;
+			if (PS.baseRoom === room) PS.baseRoom = PS.rightPanel || PS.leftPanel;
+			if (PS.room === room) PS.room = PS.baseRoom;
 		}
 
 		if (room.location === 'mini-window') {
@@ -2894,9 +3027,10 @@ export const PS = new class extends PSModel {
 			if (miniRoomIndex >= 0) {
 				PS.miniRoomList.splice(miniRoomIndex, 1);
 			}
-			if (PS.room === room) {
-				PS.room = PS.rooms[PS.miniRoomList[miniRoomIndex]] || PS.rooms[PS.miniRoomList[miniRoomIndex - 1]] || PS.mainmenu;
+			if (PS.baseRoom === room) {
+				PS.baseRoom = PS.rooms[PS.miniRoomList[miniRoomIndex]] || PS.rooms[PS.miniRoomList[miniRoomIndex - 1]] || PS.mainmenu;
 			}
+			if (PS.room === room) PS.room = PS.baseRoom;
 		}
 
 		if (this.popups.length && room.id === this.popups[this.popups.length - 1]) {
@@ -2908,17 +3042,18 @@ export const PS = new class extends PSModel {
 					// focus topmost popup
 					PS.room = PS.rooms[this.popups[this.popups.length - 1]]!;
 				} else {
-					// if popup parent is a mini-window, focus popup parent
-					PS.room = PS.rooms[room.parentRoomid ?? PS.panel.id] || PS.panel;
-					// otherwise focus current panel
-					if (PS.room.location !== 'mini-window' || PS.panel !== PS.mainmenu) PS.room = PS.panel;
+					PS.room = PS.baseRoom;
 				}
 			}
 		}
 
 		if (wasFocused) {
-			this.room.focusNextUpdate = { preventScroll: true };
+			this.queueFocus(this.room, { preventScroll: true });
 		}
+	}
+	removeRoom(room: PSRoom) {
+		this.detachRoom(room);
+		room.destroy();
 	}
 	/** do NOT use this in a while loop: see `closePopupsUntil */
 	closePopup(skipUpdate?: boolean) {
@@ -2944,7 +3079,6 @@ export const PS = new class extends PSModel {
 	join(roomid: RoomID, options?: Partial<RoomOptions> | null) {
 		// popups are always reopened rather than focused
 		if (PS.rooms[roomid] && !PS.isPopup(PS.rooms[roomid])) {
-			if (this.room.id === roomid) return;
 			this.focusRoom(roomid);
 			return;
 		}
@@ -2955,10 +3089,32 @@ export const PS = new class extends PSModel {
 		if (!roomid || roomid === 'rooms') return;
 		const room = PS.rooms[roomid];
 		if (room) {
-			this.removeRoom(room);
+			if (room.id.startsWith('dm-')) {
+				room.dismissAllNotifications();
+				this.detachedRooms[room.id] = room;
+				this.detachRoom(room);
+			} else {
+				this.removeRoom(room);
+			}
 			if (room.type === 'chat') this.updateAutojoin();
 			this.update();
 		}
+	}
+	clearDMs() {
+		let cleared = false;
+		for (const roomid in this.rooms) {
+			if (!roomid.startsWith('dm-')) continue;
+			this.removeRoom(this.rooms[roomid]!);
+			cleared = true;
+		}
+		for (const roomid in this.detachedRooms) {
+			if (!roomid.startsWith('dm-')) continue;
+			this.detachedRooms[roomid]!.destroy();
+			delete this.detachedRooms[roomid];
+			cleared = true;
+		}
+		if (cleared) this.update();
+		return cleared;
 	}
 
 	updateAutojoin() {
