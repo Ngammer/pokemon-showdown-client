@@ -141,7 +141,7 @@ const Dex = new class {
 			 prefix = 'http://192.168.0.20:3000/';
 		} else {
 			 // External
-			 prefix = 'http://181.110.88.103:3000/';
+			 prefix = 'http://181.89.208.55:3000/';
 		}
 		return prefix;
   })();

@@ -221,12 +221,12 @@ https://replay.pokemonshowdown.com/gen7randomdoublesbattle-865046831.log
 
 	<header>
 		<div class="nav-wrapper"><ul class="nav">
-			<li><a class="button nav-first" href="//pokemonshowdown.com/"><img src="//181.110.88.103:3001/images/pokemonshowdownbeta.png" srcset="//181.110.88.103:3001/images/pokemonshowdownbeta.png 1x, //181.110.88.103:3001/images/pokemonshowdownbeta@2x.png 2x" alt="Pok&eacute;mon Showdown" width="146" height="44" /> Home</a></li>
-			<li><a class="button" href="//181.110.88.103:3003/">Pok&eacute;dex</a></li>
+			<li><a class="button nav-first" href="//pokemonshowdown.com/"><img src="//181.89.208.55:3001/images/pokemonshowdownbeta.png" srcset="//181.89.208.55:3001/images/pokemonshowdownbeta.png 1x, //181.89.208.55:3001/images/pokemonshowdownbeta@2x.png 2x" alt="Pok&eacute;mon Showdown" width="146" height="44" /> Home</a></li>
+			<li><a class="button" href="//181.89.208.55:3003/">Pok&eacute;dex</a></li>
 			<li><a class="button" href="/" aria-current="true">Replay</a></li>
 			<li><a class="button purplebutton" href="//smogon.com/dex/" target="_blank">Strategy</a></li>
 			<li><a class="button nav-last purplebutton" href="//smogon.com/forums/" target="_blank">Forum</a></li>
-			<li><a class="button greenbutton nav-first nav-last" href="//181.110.88.103:3000/">Play</a></li>
+			<li><a class="button greenbutton nav-first nav-last" href="//181.89.208.55:3000/">Play</a></li>
 		</ul></div>
 	</header>
 	<script>
