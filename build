@@ -82,3 +82,6 @@ if (full) {
 		console.error(e);
 	}
 }
+
+
+execSync(`node ./build-tools/update` + full, options);
