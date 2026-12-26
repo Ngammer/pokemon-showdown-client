@@ -898,7 +898,7 @@
 					var pokemon = switchables[i];
 					var tooltipArgs = 'switchpokemon|' + i;
 					if (isReviving) {
-						if (!pokemon.fainted || this.choice.switchFlags[i]) {
+						if (!pokemon.fainted || this.choice.switchFlags[i] || pokemon.baseAbility === 'ancestorscall') {
 							switchMenu += '<button class="disabled has-tooltip" name="chooseDisabled" value="' + BattleLog.escapeHTML(pokemon.name) + (pokemon.reviving ? ',active' : !pokemon.fainted ? ',notfainted' : '') + '" data-tooltip="' + BattleLog.escapeHTML(tooltipArgs) + '">';
 						} else {
 							switchMenu += '<button name="chooseSwitch" value="' + i + '" class="has-tooltip" data-tooltip="' + BattleLog.escapeHTML(tooltipArgs) + '">';

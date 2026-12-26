@@ -1949,6 +1949,9 @@ export class BattleTooltips {
 					if (value.abilityModify(0, 'Steelized')) moveType = 'Steel';
 					if (value.abilityModify(0, 'Mineralize')) moveType = 'Rock';
 					if (value.abilityModify(0, 'Fighter Spirit')) moveType = 'Fighting';
+					if (value.abilityModify(0, 'Burning Skin')) moveType = 'Fire';
+					if (value.abilityModify(0, 'Natural Affinity')) moveType = 'Grass';
+					if (value.abilityModify(0, 'Bug Soul')) moveType = 'Bug';
 				}
 				if (value.abilityModify(0, 'Normalize')) moveType = 'Normal';
 			}
@@ -1958,7 +1961,7 @@ export class BattleTooltips {
 				forMaxMove ?
 					this.getMaxMoveFromType(moveType, forMaxMove !== true && forMaxMove || undefined) : move
 			).flags['sound'];
-			if (isSound && value.abilityModify(0, 'Liquid Voice')) {
+			if (isSound && (value.abilityModify(0, 'Liquid Voice') || value.abilityModify(0, 'Sea Opera'))) {
 				moveType = 'Water';
 			}
 			if (isSound && value.abilityModify(0, 'Icy Song')) {

@@ -472,8 +472,6 @@ export class Pokemon implements PokemonDetails, PokemonHealth {
 		if (this.side.battle.gen === 5) this.statusData.sleepTurns = 0;
 	}
 	copyVolatileFrom(pokemon: Pokemon, copySource: 'batonpass' | 'shedtail' | 'illusion' | 'doubleteam') {
-		this.boosts = pokemon.boosts;
-		this.volatiles = pokemon.volatiles;
 		// this.lastMove = pokemon.lastMove; // I think
 		if (copySource === 'batonpass') {
 			const volatilesToRemove = [
@@ -488,6 +486,10 @@ export class Pokemon implements PokemonDetails, PokemonHealth {
 			}
 		} else if (copySource === 'illusion' && this.volatiles.typechange?.[2]) {
 			delete this.volatiles.typechange;
+		} else if (copySource === 'shedtail') {
+			this.volatiles = pokemon.volatiles;
+		} else if (copySource === 'doubleteam') {
+			this.boosts = { spe: 1 };
 		}
 		// Shed Tail doesn't need special handling because the source already has
 		// its volatiles except Substitute cleared in switchOut.
