@@ -1953,7 +1953,6 @@ export class BattleTooltips {
 					if (value.abilityModify(0, 'Natural Affinity')) moveType = 'Grass';
 					if (value.abilityModify(0, 'Bug Soul')) moveType = 'Bug';
 				}
-				if (value.abilityModify(0, 'Normalize')) moveType = 'Normal';
 			}
 
 			// There aren't any max moves with the sound flag, but if there were, Liquid Voice would make them water type
